@@ -89,7 +89,7 @@ class TrackerTests(unittest.TestCase):
         sim = Sim()
         sim.step(seconds=60)
         self.assertEqual(sim.out.enforce, "break")
-        # RTC wake after 61 s asleep: break is over, no more enforcement.
+        # Woken manually after 61 s asleep: break is over, no more enforcement.
         out = sim.suspend_and_wake(61)
         self.assertIsNone(out.enforce)
         self.assertTrue(any(t["code"] == "break_over" for t in out.toasts))
@@ -177,7 +177,6 @@ class TrackerTests(unittest.TestCase):
         out = sim.step(seconds=60)
         self.assertEqual(out.enforce, "locked")
         self.assertEqual(sim.tr.break_until, 0.0)
-        self.assertTrue(out.clear_rtc)
 
     def test_disable_clears_break_and_stops_counting(self):
         sim = Sim()
@@ -186,7 +185,6 @@ class TrackerTests(unittest.TestCase):
         sim.tr.settings["enabled"] = False
         out = sim.step(seconds=1)
         self.assertIsNone(out.enforce)
-        self.assertTrue(out.clear_rtc)
         self.assertEqual(sim.tr.break_until, 0.0)
         played = sim.tr.played_s
         sim.step(seconds=10)
@@ -402,7 +400,7 @@ class PluginTests(unittest.TestCase):
     def test_get_state_shape(self):
         state = self.run_async(self.plugin.get_state())
         for key in ("enabled", "state", "played_today_s", "session_remaining_s",
-                    "break_remaining_s", "pin_set", "unlocked", "rtc_wake_supported"):
+                    "break_remaining_s", "pin_set", "unlocked", "suspend_in_flight"):
             self.assertIn(key, state)
         self.assertEqual(state["state"], "idle")
         self.assertFalse(state["pin_set"])
@@ -448,7 +446,8 @@ class PluginTests(unittest.TestCase):
                 toasts.append(body)
 
             plugin._emit_toast = fake_toast
-            plugin._arm_rtc = lambda epoch: True
+            plugin._arm_kind = None
+            plugin._arm_at = 0.0
 
             async def fake_suspend():
                 plugin._suspend_called = True
@@ -475,7 +474,6 @@ class PluginTests(unittest.TestCase):
 
         async def scenario():
             plugin._emit_toast = lambda title, body: asyncio.sleep(0)
-            plugin._arm_rtc = lambda epoch: True
             plugin._arm_kind = None
             plugin._arm_at = 0.0
             plugin._suspend_retry_at = 1300.0
@@ -583,7 +581,6 @@ class IntegrationTests(unittest.TestCase):
         plugin.pin = main.PinManager(plugin._pin_path(), now_fn=clock.now)
         plugin._now = clock.now
         plugin._mono = lambda: clock.mono
-        plugin._arm_rtc = lambda epoch: True
         plugin._maybe_persist = lambda *args, **kwargs: None
 
         class Detector:
@@ -594,13 +591,21 @@ class IntegrationTests(unittest.TestCase):
 
         plugin.detector = Detector()
         suspends = []
+        break_suspends = {"count": 0}
 
         async def fake_systemctl(args):
             suspends.append(list(args))
             if plugin.tracker.break_until > clock.wall:
-                # RTC wakes exactly at the end of the break.
-                clock.mono += 0.5
-                clock.wall = plugin.tracker.break_until + 1.0
+                break_suspends["count"] += 1
+                if break_suspends["count"] == 1:
+                    # User wakes the device manually after 60 s of the break:
+                    # break time is not over yet, so it is suspended again.
+                    clock.wall += 60.0
+                    clock.mono += 0.5
+                else:
+                    # Next manual wake happens after the break has elapsed.
+                    clock.mono += 0.5
+                    clock.wall = plugin.tracker.break_until + 1.0
             else:
                 # Daily lock: the user wakes the device after a few seconds.
                 clock.wall += 10.0
@@ -617,14 +622,16 @@ class IntegrationTests(unittest.TestCase):
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
 
-            # 1) 5 minutes of play -> forced break with exactly one suspend.
+            # 1) 5 minutes of play -> break; early wake -> suspended again,
+            #    second wake after the break -> play continues.
             for _ in range(400):
                 await tick()
-                if suspends:
+                if len(suspends) >= 2:
                     break
             self.assertAlmostEqual(plugin.tracker.played_s, 300.0, delta=2.0)
-            self.assertEqual(suspends, [["suspend"]])
+            self.assertEqual(suspends, [["suspend"], ["suspend"]])
             self.assertLessEqual(plugin.tracker.break_until, clock.wall)
+            self.assertEqual(break_suspends["count"], 2)
 
             # 2) Play on until the 30 minute daily limit locks the device.
             for _ in range(6000):
@@ -635,7 +642,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(plugin.tracker.played_s, 1800.0)
             self.assertLess(plugin.tracker.played_s, 1803.0)
 
-            # Lock suspends again after each wake, without any RTC wake.
+            # Lock suspends again after each wake.
             before = len(suspends)
             for _ in range(25):
                 await tick()

@@ -10,12 +10,12 @@ Tracks daily play time and enforces breaks by suspending the Steam Deck:
 * Play time is accumulated with ``time.monotonic()``, which excludes suspend
   time; breaks and the daily lock use wall-clock time (``time.time()``), so
   sleep counts towards them.
-* A forced break suspends the device via ``systemctl suspend`` and arms the
-  RTC wake alarm (``/sys/class/rtc/rtc0/wakealarm``) for the end of the break.
-  If the device is woken early, a short toast is shown and it is suspended
-  again after a few seconds.
+* A forced break suspends the device via ``systemctl suspend`` (no RTC wake
+  alarm: the Deck never wakes up by itself). If the device is woken early,
+  a short toast is shown and it is suspended again after a few seconds;
+  once the break has elapsed, play continues normally.
 * Reaching the daily limit locks the device until local midnight (suspend on
-  every wake, no RTC wake alarm).
+  every wake, no automatic wake).
 """
 
 from __future__ import annotations
@@ -44,7 +44,6 @@ SUSPEND_RETRY_S = 20.0   # backoff when systemctl suspend fails
 PERSIST_INTERVAL_S = 5.0
 SLEPT_MIN_GAP_S = 5.0    # wall-clock minus monotonic gap => device slept
 
-RTC_WAKEALARM = "/sys/class/rtc/rtc0/wakealarm"
 SYSTEMCTL = shutil.which("systemctl") or "/usr/bin/systemctl"
 
 PIN_MIN_LEN = 4
@@ -377,7 +376,6 @@ class TickOutcome:
     enforce: Optional[str] = None          # "break" | "locked" | None
     enforce_remaining_s: float = 0.0
     toasts: List[Dict[str, Any]] = field(default_factory=list)
-    clear_rtc: bool = False
     important: bool = False
 
 
@@ -447,7 +445,6 @@ class Tracker:
                 self.session_s = 0.0
                 self.last_play_wall = 0.0
                 self.session_warned = False
-                out.clear_rtc = True
                 out.important = True
             self._enabled_prev = False
             return out
@@ -465,7 +462,6 @@ class Tracker:
         if self.is_locked():
             if self.break_until:
                 self.break_until = 0.0
-                out.clear_rtc = True
             if self.session_s or self.session_warned:
                 self.session_s = 0.0
                 self.session_warned = False
@@ -486,7 +482,6 @@ class Tracker:
             self.break_until = 0.0
             self.session_s = 0.0
             self.session_warned = False
-            out.clear_rtc = True
             out.important = True
             out.toasts.append({"code": "break_over"})
 
@@ -514,7 +509,6 @@ class Tracker:
             self.break_until = 0.0
             self.session_s = 0.0
             self.session_warned = False
-            out.clear_rtc = True
             out.enforce = "locked"
             out.enforce_remaining_s = max(0.0, next_midnight(now_wall) - now_wall)
             out.important = True
@@ -600,7 +594,6 @@ class Plugin:
         self._suspend_retry_at = 0.0
         self._arm_kind: Optional[str] = None
         self._arm_at = 0.0
-        self._rtc_armed_epoch = 0
         self._last_persist_wall = 0.0
         self._last_suspend_error = ""
         self._game_appid: Optional[str] = None
@@ -652,39 +645,6 @@ class Plugin:
             self._persist_state()
             self._last_persist_wall = now
 
-    # ---- RTC wake alarm ----
-    def _arm_rtc(self, epoch: int) -> bool:
-        epoch = int(epoch)
-        if epoch <= time.time() + 10:
-            return False
-        try:
-            with open(RTC_WAKEALARM, "w") as handle:
-                handle.write("0\n")
-            time.sleep(0.05)
-            with open(RTC_WAKEALARM, "w") as handle:
-                handle.write(f"{epoch}\n")
-            self._rtc_armed_epoch = epoch
-            decky.logger.info("ScreenTime: RTC wake armed for %s",
-                              time.strftime("%H:%M:%S", time.localtime(epoch)))
-            return True
-        except OSError as exc:
-            decky.logger.warning("ScreenTime: could not arm RTC wake alarm: %s", exc)
-            return False
-
-    def _clear_rtc(self) -> None:
-        if not self._rtc_armed_epoch:
-            return
-        self._disarm_rtc_file()
-        self._rtc_armed_epoch = 0
-
-    @staticmethod
-    def _disarm_rtc_file() -> None:
-        try:
-            with open(RTC_WAKEALARM, "w") as handle:
-                handle.write("0\n")
-        except OSError:
-            pass
-
     # ---- toasts ----
     async def _emit_toast(self, title: str, body: str) -> None:
         try:
@@ -727,8 +687,6 @@ class Plugin:
                 await self._emit_toast(
                     "ScreenTime", "Tageslimit erreicht — gesperrt bis 0:00.")
         if now >= self._arm_at and self._suspend_task is None:
-            if kind == "break" and self.tracker is not None:
-                self._arm_rtc(int(math.ceil(self.tracker.break_until)))
             self._suspend_task = asyncio.create_task(self._suspend_once())
 
     async def _run_systemctl(self, args: List[str]) -> tuple:
@@ -791,8 +749,6 @@ class Plugin:
         out = self.tracker.tick(now_wall, now_mono, appid is not None, appid)
         if out.toasts:
             await self._emit_outcome_toasts(out.toasts)
-        if out.clear_rtc:
-            self._clear_rtc()
         if out.enforce:
             await self._enforce(out.enforce, out.enforce_remaining_s, now_wall)
         else:
@@ -817,9 +773,6 @@ class Plugin:
         self.tracker.restore(read_json(self._state_path()), now_wall)
         self.pin = PinManager(self._pin_path(), now_fn=self._now)
         self._unloaded = False
-        if self.tracker.break_until <= now_wall:
-            # Drop a stale RTC alarm from an interrupted break (crash/update).
-            self._disarm_rtc_file()
         decky.logger.info(
             "ScreenTime v2 loaded (enabled=%s, played=%.0fs, break_until=%s, pin=%s)",
             self.settings.get("enabled"), self.tracker.played_s,
@@ -840,7 +793,6 @@ class Plugin:
             self._suspend_task.cancel()
             self._suspend_task = None
         self._persist_state()
-        self._clear_rtc()
         decky.logger.info("ScreenTime v2 unloaded.")
 
     async def _uninstall(self) -> None:
@@ -888,7 +840,6 @@ class Plugin:
             "lockout_remaining_s": pin_status["lockout_remaining_s"],
             "suspend_in_flight": self._suspend_in_flight,
             "suspend_error": self._last_suspend_error,
-            "rtc_wake_supported": os.path.exists(RTC_WAKEALARM),
         }
 
     async def set_settings(self, patch: Any) -> bool:

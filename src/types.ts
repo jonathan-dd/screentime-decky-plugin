@@ -21,7 +21,6 @@ export interface PluginState {
     lockout_remaining_s: number;
     suspend_in_flight: boolean;
     suspend_error: string;
-    rtc_wake_supported: boolean;
 }
 
 export interface SettingPatch {
