@@ -1,11 +1,70 @@
 ## This plugin was vibe-coded for my personal use. Use at your own risk!
 
-# ScreenTime — Decky-Plugin für SteamOS
+# ScreenTime v2 — Decky-Plugin für Steam Deck
 
-**ScreenTime** Enforces regular breaks from gaming on the Steam Deck: sessions are time-limited, you’re warned before a session ends, and afterward the device goes into sleep mode until the break is over.
+Spielzeit-Begrenzung für die Steam Deck, durchgesetzt mit `systemctl suspend`:
+
+- **20 Minuten am Stück** spielen (einstellbar), danach **20 Minuten Pause** (einstellbar).
+- **2 Stunden pro Tag** (einstellbar), danach ist das Gerät bis Mitternacht gesperrt.
+- Vorwarnung per Steam-Toast (Standard: 60 s vorher), auch während ein Spiel läuft.
+
+Die Logik läuft komplett im Python-Backend (Decky Loader, als root). Das Frontend ist nur Anzeige und Einstellungen — es muss nicht offen sein, und ein Neustart der Steam-UI setzt keine Timer zurück.
+
+## Verhalten
+
+### Was zählt als Spielzeit?
+
+Nur die Zeit, in der ein **über Steam gestartetes Spiel** läuft (Game Mode oder Desktop Mode). Die Erkennung liest den Kernel:
+
+1. systemd-Scope `app-steam-app<AppID>-<pid>.scope` in `/proc/<pid>/cgroup` (Game Mode),
+2. Fallback: der Steam-`reaper`-Prozess mit `AppId=<n>` in `/proc/<pid>/cmdline` (Desktop Mode).
+
+Steam-Menü, Store, YouTube, Desktop-Anwendungen und Nicht-Steam-Programme (Emulatoren, Heroic usw., solange sie nicht über Steam gestartet werden) zählen nicht. Steam selbst wird nicht gefragt — ein Steam-UI-Neustart ändert nichts an den Timern.
+
+### Am Stück / Pause
+
+- Die Session summiert Spielzeit über kurze Unterbrechungen hinweg (Spielwechsel, Menü). Erst wenn **mindestens die Pausenlänge** (Standard 20 Min) am Stück kein Spiel läuft, beginnt die Session wieder bei null. Ein Spiel neu zu starten setzt die Session also nicht zurück.
+- Ist die Session voll: Toast, dann wird das Gerät nach 4 Sekunden suspendiert. Für das Pausenende wird der RTC-Weckalarm (`/sys/class/rtc/rtc0/wakealarm`) gestellt, sodass die Deck nach Ablauf der Pause von selbst aufwacht.
+- Wird das Gerät während der Pause vorzeitig aufgeweckt, erscheint ein Toast mit der Restzeit und es wird nach 4 Sekunden erneut suspendiert. Läuft während der Pause gar kein Spiel (z. B. du bist im Desktop Mode), wird nicht suspendiert; ein Spielstart während der Pause löst sofort die Pause-Sperre aus.
+- Pausenzeit und Tageslimit laufen in Wanduhrzeit (Schlafzeit zählt mit), Spielzeit in Wachzeit (`CLOCK_MONOTONIC`, Suspend zählt nicht).
+
+### Tageslimit
+
+Bei Erreichen des Tageslimits (Standard 120 Min) wird das Gerät suspendiert und bleibt bis Mitternacht gesperrt: Jedes Aufwachen zeigt einen Toast und suspendiert nach 4 Sekunden erneut (kein RTC-Weckalarm, damit die Deck nachts nicht von selbst angeht). Um Mitternacht (lokale Zeit) wird der Tageszähler zurückgesetzt und die Sperre endet beim nächsten Aufwachen.
+
+### PIN-Schutz (optional)
+
+Ein 4–6-stelliger PIN schützt Einstellungen und den Aktiv-Schalter. Nach dem Entsperren bleibt das Panel 10 Minuten offen; 5 Fehlversuche sperren die Eingabe 60 Sekunden. Der PIN wird als PBKDF2-Hash in `pin.json` im Plugin-Settings-Ordner gespeichert (`$DECKY_PLUGIN_SETTINGS_DIR`, üblicherweise `/home/deck/homebrew/settings/ScreenTime/`). PIN vergessen: `pin.json` löschen, danach ist der Schutz aus.
+
+Der PIN ist eine Hürde gegen schnelles Austricksen im QAM, kein Schutz gegen Root-Zugriff.
+
+## Grenzen / Voraussetzungen
+
+- Backend läuft wegen `systemctl suspend` und des RTC-Sysfs-Writes als **root** (`"flags": ["root"]` in `plugin.json`).
+- Falls ein Prozess den Suspend blockiert (z. B. Steam-Download), wird der Aufruf mit `systemctl suspend -i` wiederholt.
+- Der RTC-Weckalarm ist die einzige Automatik; unterstützt die Firmware ihn nicht, bleibt die Deck nach der Pause suspendiert, bis du sie selbst aufweckst. Die Pause läuft trotzdem per Wanduhr weiter und ist beim Aufwachen beendet.
+- Suspend/RTC/Game-Erkennung sind in Unit-Tests mit simulierten Daten abgedeckt, aber nicht auf einer echten Steam Deck getestet. Einmal auf dem Gerät prüfen: Spiel starten, Session-Ende abwarten, Aufwachen nach Pause kontrollieren.
+- Nach einem Plugin-Update lädt die Steam-UI die alte Frontend-Version aus dem Speicher: Decky-Plugin einmal neu laden/deaktivieren-aktivieren oder Steam neu starten.
+
+## Installation
+
+1. ZIP bauen oder aus den GitHub Actions Artefakten herunterladen (`ScreenTime.zip`).
+2. Auf der Deck im Game Mode: **Decky → Einstellungen → Entwickler → Plugin aus ZIP installieren**.
+3. QAM → ScreenTime: Status prüfen, optional PIN setzen.
+
+## Entwicklung
+
+```sh
+pnpm install
+pnpm run build          # Frontend -> dist/index.js
+python3 -m unittest discover -s tests -v   # Backend-Tests (37 Tests)
+```
+
+Dateien:
+
+- `main.py` — Backend: `GameDetector` (`/proc`), `Tracker` (Zustandsmaschine), `PinManager`, `Plugin` (Decky-Bridge, Suspend/RTC/Persistenz).
+- `src/index.tsx`, `src/api.ts`, `src/types.ts` — QAM-Panel, Toasts, IPC.
+- `tests/test_main.py` — Unit-Tests mit Stub-`decky`, simulierter Uhr und Fake-`/proc`.
+- `plugin.json` — Name, Version, `root`-Flag, `api_version: 1`.
 
 [MIT](LICENSE) — Copyright (c) 2026 Jonathan Dechow
-
-## Nach Plugin-Updates
-
-Das Steam-UI behält nach einem Plugin-Update die alte Frontend-Version im Speicher. Erst ein Plugin-Reload (Decky → Plugin deaktivieren/aktivieren bzw. „Reload") oder ein Steam-Neustart lädt die neue Oberfläche — sonst laufen Buttons ins Leere.

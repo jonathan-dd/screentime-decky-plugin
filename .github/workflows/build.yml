@@ -1,4 +1,4 @@
-name: Build & Release
+name: Build
 
 on:
   push:
@@ -28,8 +28,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install
 
-      - name: Build
+      - name: Build frontend
         run: pnpm run build
+
+      - name: Run backend tests
+        run: python3 -m unittest discover -s tests -v
 
       - name: Read version from plugin.json
         id: version
@@ -37,33 +40,21 @@ jobs:
 
       - name: Package zip
         run: |
-          mkdir -p /tmp/package
-          cp LICENSE README.md main.py package.json plugin.json /tmp/package/
-          cp -r dist /tmp/package/
+          mkdir -p /tmp/package/ScreenTime
+          cp LICENSE README.md main.py package.json plugin.json /tmp/package/ScreenTime/
+          cp -r dist /tmp/package/ScreenTime/
           cd /tmp/package
-          zip -r "$GITHUB_WORKSPACE/ScreenTime.zip" .
+          zip -r "$GITHUB_WORKSPACE/ScreenTime.zip" ScreenTime
 
-      - name: Check if version increased (push only)
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenTime-v${{ steps.version.outputs.version }}
+          path: ScreenTime.zip
+
+      - name: Check if a release should be created
         id: check
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          latest_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
-          latest_ver="${latest_tag#v}"
-          if [ -z "$latest_ver" ]; then
-            echo "No existing release found, will publish."
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-          elif [ "$(printf '%s\n%s\n' "$latest_ver" "$VERSION" | sort -V | tail -n1)" = "$VERSION" ] && [ "$VERSION" != "$latest_ver" ]; then
-            echo "Version increased from $latest_ver to $VERSION, will publish."
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Version $VERSION not higher than latest release $latest_ver, skipping release."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create / update release
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -73,17 +64,26 @@ jobs:
             echo "Manual run: replacing release v$VERSION if it exists."
             gh release delete "v$VERSION" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
             should_release=true
-          elif [ "${{ steps.check.outputs.should_release }}" = "true" ]; then
-            should_release=true
-          fi
-
-          if [ "$should_release" = "true" ]; then
-            gh release create "v$VERSION" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "ScreenTime v$VERSION" \
-              --generate-notes \
-              ScreenTime.zip
           else
-            echo "Skipping release."
+            latest_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+            latest_ver="${latest_tag#v}"
+            if [ -z "$latest_ver" ]; then
+              should_release=true
+            elif [ "$(printf '%s\n%s\n' "$latest_ver" "$VERSION" | sort -V | tail -n1)" = "$VERSION" ] && [ "$VERSION" != "$latest_ver" ]; then
+              should_release=true
+            fi
           fi
+          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "ScreenTime v$VERSION" \
+            --generate-notes \
+            ScreenTime.zip

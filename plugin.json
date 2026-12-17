@@ -1,15 +1,12 @@
 {
-    "name": "ScreenTime",
-    "author": "Jonathan Dechow",
-    "version": "1.5.6",
-    "main": "main.py",
-    "flags": [],
-    "api_version": 1,
-    "publish": {
-        "tags": [
-            "utility",
-            "screen-time"
-        ],
-        "description": "Erzwingt regelmäßige Spielpausen: Sitzungen begrenzen, rechtzeitig warnen und das Gerät in den Ruhemodus versetzen."
-    }
+  "name": "ScreenTime",
+  "author": "Jonathan Dechow",
+  "version": "2.0.0",
+  "main": "main.py",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "screen-time"],
+    "description": "Spielzeit-Begrenzung für Steam Deck: 20 Minuten spielen, 20 Minuten Pause, 2 Stunden am Tag — durchgesetzt per Suspend."
+  }
 }

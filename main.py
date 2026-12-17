@@ -1,796 +1,953 @@
-# ScreenTime - Decky-Loader-Plugin
-# Python-Backend: Zustandsmaschine für erzwungene Spielpausen auf der Steam Deck.
-#
-# Zeitlogik: Der Plugin-Prozess friert beim System-Suspend ein —
-# time.monotonic() zählt nur Wachzeit, time.time() (Wanduhr) läuft weiter.
-# Spielzeit wird daher über monotonic aufsummiert (Schlafzeit zählt nicht),
-# die 10-Minuten-Pause zählt in Wanduhr ab der ersten Suspension
-# (inklusive Schlafzeit). Suspend/Wake wird über einen Wanduhr-Sprung
-# von mehr als 30 Sekunden zwischen zwei Ticks erkannt; nach einem
-# eigenen Suspend-Versuch genügen auch 5 Sekunden Sprung bei stehender
-# monotonic-Uhr (der Prozess war eingefroren).
+"""ScreenTime v2 — Python backend for the Decky Loader plugin.
+
+Tracks daily play time and enforces breaks by suspending the Steam Deck:
+
+* Only time while a Steam-launched game is running counts as play time.
+  Games are detected from the kernel (systemd scope ``app-steam-app<id>-`` in
+  ``/proc/<pid>/cgroup`` and the Steam ``reaper`` launcher in
+  ``/proc/<pid>/cmdline``), so the frontend/Steam UI is not needed and a
+  restarted Steam UI cannot reset the timers.
+* Play time is accumulated with ``time.monotonic()``, which excludes suspend
+  time; breaks and the daily lock use wall-clock time (``time.time()``), so
+  sleep counts towards them.
+* A forced break suspends the device via ``systemctl suspend`` and arms the
+  RTC wake alarm (``/sys/class/rtc/rtc0/wakealarm``) for the end of the break.
+  If the device is woken early, a short toast is shown and it is suspended
+  again after a few seconds.
+* Reaching the daily limit locks the device until local midnight (suspend on
+  every wake, no RTC wake alarm).
+"""
+
+from __future__ import annotations
 
 import asyncio
 import base64
+import datetime
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
+import shutil
 import time
-from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
 import decky
 
-# --- Konstanten des Verhaltens (siehe README) ---
-# Die Zeit-Werte (Sitzung/Pause/Limit/Vorwarnung) sind jetzt einstellbar
-# (siehe SETTING_SPECS); die Defaults entsprechen den bisherigen Werten.
-MANUAL_SUSPEND_GAP_S = 30.0     # Wanduhr-Sprung > 30 s zwischen Ticks => Suspend/Wake
-SUSPEND_WAKE_GAP_S = 5.0        # Nach eigenem Suspend-Versuch genügt als Wake-Beweis
-                                # ein Wanduhr-Sprung > 5 s bei kaum gelaufener
-                                # monotonic-Uhr (Prozess war eingefroren) — erkennt
-                                # auch kurzes manuelles Aufwachen zum Pausieren.
-TOAST_AFTER_WAKE_S = 20.0       # In der Pause: Toast erst nach 20 Sekunden Wachzeit
-RESUSPEND_AFTER_TOAST_S = 10.0  # In der Pause: 10 s nach dem Toast EIN weiterer Ruhemodus
-TICK_S = 1.0                    # Tick-Intervall des Hintergrund-Loops
-PERSIST_DEBOUNCE_S = 10.0       # Statusdatei sparsam schreiben: max. alle 10 s
-STATE_FILE = 'state.json'
-HISTORY_FILE = 'history.json'   # Tag -> gespielte Sekunden (Kurzhistorie)
-HISTORY_MAX_DAYS = 30           # Aufbewahrung: 30 Kalendertage
+PLUGIN_ID = "screentime"
+TICK_S = 1.0
+MAX_TICK_DELTA_S = 5.0
+GRACE_S = 4.0            # awake time before a forced suspend (toast readable)
+SUSPEND_RETRY_S = 20.0   # backoff when systemctl suspend fails
+PERSIST_INTERVAL_S = 5.0
+SLEPT_MIN_GAP_S = 5.0    # wall-clock minus monotonic gap => device slept
 
-# --- PIN-Schutz (seit v1.4 abschaltbar über pin_enabled in pin.json) ---
-# Einstellungen und der Aktiv-Schalter sind gesperrt, solange der Schutz
-# AKTIV ist und nicht per PIN entsperrt wurde. Legacy-pin.json (Hash ohne
-# pin_enabled-Feld) zählt wie in v1.3.x als aktiv; fehlt der Hash, ist der
-# Schutz AUS — egal was das Feld sagt. Nach dem Entsperren bleibt das Panel
-# 10 Minuten offen; jede geschützte Aktion setzt die Frist neu.
-PIN_FILE = 'pin.json'           # bewusst SEPARAT von state.json: 'PIN vergessen'
-                                # => pin.json per Konsole löschen => Setup-Flow
-PIN_ITERATIONS = 100_000        # PBKDF2-HMAC-SHA256
-PIN_SALT_BYTES = 16             # 16-Byte-Random-Salt
+RTC_WAKEALARM = "/sys/class/rtc/rtc0/wakealarm"
+SYSTEMCTL = shutil.which("systemctl") or "/usr/bin/systemctl"
+
 PIN_MIN_LEN = 4
-PIN_MAX_LEN = 8
-UNLOCK_TIMEOUT_S = 600.0        # 10 Minuten offen nach Unlock/geschützter Aktion
-LOCKOUT_S = 60.0                # 60 s Sperre nach 5 fehlgeschlagenen Versuchen
+PIN_MAX_LEN = 6
+PIN_ITERATIONS = 100_000
+UNLOCK_WINDOW_S = 600.0
 MAX_FAILED_UNLOCK = 5
+LOCKOUT_S = 60.0
 
-# Einstellbare Werte: Key -> (Default, min, max). Minuten bzw. Sekunden.
-# Das Backend clampt JEDES Mal (IPC und Laden) — Frontend-Angaben werden
-# nie vertraut.
-SETTING_SPECS: Dict[str, Any] = {
-    'session_minutes':         (20, 5, 180),
-    'break_minutes':           (10, 5, 120),
-    'daily_limit_minutes':     (120, 30, 720),
-    'reduced_session_minutes': (5, 1, 60),
-    'warn_before_seconds':     (60, 15, 300),
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "enabled": True,
+    "daily_limit_min": 120,
+    "session_min": 20,
+    "break_min": 20,
+    "warn_sec": 60,
 }
-DEFAULT_SETTINGS: Dict[str, int] = {k: spec[0] for k, spec in SETTING_SPECS.items()}
 
-STATE_IDLE = 'idle'
-STATE_PLAYING = 'playing'
-STATE_BREAKING = 'breaking'
+SETTING_RANGES: Dict[str, tuple] = {
+    "daily_limit_min": (30, 480),
+    "session_min": (5, 120),
+    "break_min": (5, 60),
+    "warn_sec": (15, 300),
+}
 
 
-class Plugin:
-    """Backend-Zustandsmaschine, vom Decky-Loader instanziiert.
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
 
-    IPC-Methoden (aus dem Frontend via @decky/api callable aufrufbar):
-      - set_game_running(is_running): Frontend meldet Start/Stop einer Steam-App
-      - get_history():                Spielzeit der letzten 7 Tage (offen/lesend)
-      - set_enabled(enabled):         Plugin an/aus (persistiert, PIN-geschützt)
-      - get_state():                  Status für das QAM-Panel
-      - get_settings()/set_settings(): Einstellungen lesen/ändern (ändern: geschützt)
-      - pin_status():                 PIN-Zustand (offen/lesend)
-      - setup_pin(pin):               Erste PIN festlegen (nur solange keine existiert)
-      - unlock(pin)/lock():           Entsperren (Rate-Limit) / manuell sperren
-      - set_pin(current_pin, new_pin): PIN ändern (braucht Unlock + aktuelle PIN)
-      - get_pin_protection():         Schutz-Zustand {enabled, pin_set, unlocked}
-      - set_pin_protection(e, pin):   Schutz an/aus — an ohne Unlock (ohne PIN
-                                      muss eine gültige PIN mitgegeben werden),
-                                      aus nur mit offenen Unlock-Fenster
+def local_day(ts: float) -> str:
+    """Local calendar day (YYYY-MM-DD) for a unix timestamp."""
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def next_midnight(ts: float) -> float:
+    """Unix timestamp of the next local midnight."""
+    lt = time.localtime(ts)
+    day = datetime.date(lt.tm_year, lt.tm_mon, lt.tm_mday) + datetime.timedelta(days=1)
+    return time.mktime((day.year, day.month, day.day, 0, 0, 0, 0, 0, -1))
+
+
+def clamp_int(raw: Any, lo: int, hi: int, fallback: int) -> int:
+    """Clamp a numeric setting into [lo, hi]; nonsense keeps the fallback."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return int(fallback)
+    if not math.isfinite(value):
+        return int(fallback)
+    return int(round(min(float(hi), max(float(lo), value))))
+
+
+def sanitize_settings(raw: Any, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Merge raw settings over base/defaults, clamping every known key."""
+    out: Dict[str, Any] = dict(DEFAULT_SETTINGS if base is None else base)
+    if not isinstance(raw, dict):
+        return out
+    if "enabled" in raw:
+        out["enabled"] = bool(raw["enabled"])
+    for key, (lo, hi) in SETTING_RANGES.items():
+        if key in raw:
+            fallback = out.get(key, DEFAULT_SETTINGS[key])
+            out[key] = clamp_int(raw[key], lo, hi, int(fallback))
+    return out
+
+
+def _finite_nonneg(value: Any, fallback: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(number) or number < 0.0:
+        return fallback
+    return number
+
+
+def atomic_write_json(path: str, data: Any) -> bool:
+    """Write JSON atomically (tmp + os.replace). Returns False on OSError."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        decky.logger.exception("ScreenTime: could not write %s", path)
+        return False
+
+
+def read_json(path: str) -> Any:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------
+# Game detection (kernel based, independent of the Steam UI)
+# --------------------------------------------------------------------------
+
+class GameDetector:
+    """Detects a running Steam-launched game from /proc.
+
+    Primary signal: Steam puts each game in a systemd user scope named
+    ``app-steam-app<appid>-<reaperpid>.scope``; the scope shows up in
+    ``/proc/<pid>/cgroup`` of every process in it. Fallback (used on desktop
+    sessions where Steam may not create scopes): the per-game ``reaper``
+    process with ``AppId=<n>`` on its command line.
     """
 
-    def __init__(self):
-        self.loop = None
-        self._tick_task = None
-        # Persistierter Zustand
-        self.enabled = True
-        self.total_today_s = 0.0
-        self.day = time.strftime('%Y-%m-%d')
-        self.settings: Dict[str, int] = dict(DEFAULT_SETTINGS)
-        self.history: Dict[str, float] = {}   # 'YYYY-MM-DD' -> Sekunden
-        # Laufzeitzustand
-        self.state = STATE_IDLE
-        self.game_running = False
-        self.session_s = 0.0          # Wachzeit der aktuellen Sitzung
-        self.warned = False           # Vorankündigung für diese Sitzung gezeigt?
-        self.break_start_wall = 0.0   # Wanduhr-Zeitpunkt des Pausenbeginns
-        self.awake_s = 0.0            # Wachzeit seit dem letzten erkannten Wake (in der Pause)
-        # 'suspend_now' wurde für diesen Wach-Zyklus emittiert und noch nicht
-        # durch einen erkannten Wake bestätigt. Pro Wach-Zyklus genau EIN
-        # Versuch (v1.5.6): Schlägt er fehl, bleibt das Gerät wach — keine
-        # Retries (die verursachten nach unerkannten Kurzwakes ein
-        # Wake/Suspend-Hämmern).
-        self.suspend_pending = False
-        self.break_toast_shown = False
-        # Zeitmarker des letzten Ticks
-        self.last_wall = time.time()
-        self.last_mono = time.monotonic()
-        self._last_persist_wall = 0.0
-        # PIN-Gate (nur In-Memory, nicht persistiert)
-        self.unlocked_until = 0.0     # Wanduhr; 0.0 = gesperrt
-        self.failed_unlocks = 0
-        self.lockout_until = 0.0      # Wanduhr; 0.0 = kein Lockout
+    _SCOPE_RE = re.compile(rb"app-steam-app(\d+)-")
+    _APPID_ARG_RE = re.compile(rb"^AppId=(\d+)$")
 
-    # --- Persistenz ---
+    def __init__(self, proc_root: str = "/proc"):
+        self.proc_root = proc_root
+        self._cache: Optional[Dict[str, Any]] = None
 
-    def _persist_dir(self) -> str:
-        """Verzeichnis der Statusdatei; bevorzugt die Plugin-Runtime-Dir des Loaders."""
-        d = getattr(decky, 'DECKY_PLUGIN_RUNTIME_DIR', None)
-        if not d:
-            base = getattr(decky, 'DECKY_RUNTIME_DIR', decky.DECKY_HOME)
-            d = os.path.join(base, 'screentime-decky-plugin')
-        os.makedirs(d, exist_ok=True)
-        return d
+    def detect(self) -> Optional[str]:
+        """Return the running Steam AppID (string) or None."""
+        if self._cache and self._still_alive(self._cache):
+            return self._cache["appid"]
+        self._cache = None
+        found = self._scan_scopes() or self._scan_reapers()
+        if found:
+            self._cache = found
+            return found["appid"]
+        return None
 
-    def _state_path(self) -> str:
-        return os.path.join(self._persist_dir(), STATE_FILE)
-
-    # --- Kurzhistorie (history.json: Tag -> Sekunden, separat von state) ---
-
-    def _history_path(self) -> str:
-        return os.path.join(self._persist_dir(), HISTORY_FILE)
-
-    def _load_history(self) -> None:
-        """Gespeicherte Historie laden; kaputte Datei => leere Historie."""
+    def _still_alive(self, cached: Dict[str, Any]) -> bool:
+        pid = cached["pid"]
         try:
-            with open(self._history_path(), 'r', encoding='utf-8') as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        clean: Dict[str, float] = {}
-        for day, seconds in data.items():
-            # Key-Format prüfen (YYYY-MM-DD); Müll-Keys und Werte <= 0 verwerfen
-            # (die Historie führt nur tatsächlich gespielte Tage).
-            try:
-                time.strptime(str(day), '%Y-%m-%d')
-                secs = float(seconds)
-            except (TypeError, ValueError):
-                continue
-            if secs > 0.0:
-                clean[str(day)] = secs
-        self.history = clean
-
-    def _save_history(self) -> None:
-        """Historie atomar schreiben (tmp + os.replace), auf 30 Tage gekappt."""
-        keep = sorted(self.history.keys())[-HISTORY_MAX_DAYS:]
-        capped = {day: self.history[day] for day in keep}
-        self.history = capped
-        path = self._history_path()
-        tmp = path + '.tmp'
-        try:
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(capped, f)
-            os.replace(tmp, path)
+            if cached["source"] == "scope":
+                with open(os.path.join(self.proc_root, str(pid), "cgroup"), "rb") as handle:
+                    data = handle.read()
+                match = self._SCOPE_RE.search(data)
+                return bool(match and match.group(1).decode() == cached["appid"])
+            with open(os.path.join(self.proc_root, str(pid), "cmdline"), "rb") as handle:
+                data = handle.read()
+            return self._reaper_appid(data) == cached["appid"]
         except OSError:
-            decky.logger.exception('ScreenTime: Konnte die Historie nicht schreiben.')
-
-    def _record_history_for(self, day: str, seconds: Any) -> None:
-        """Einen abgeschlossenen Tag in die Historie übernehmen (nur echte Werte)."""
-        try:
-            time.strptime(str(day), '%Y-%m-%d')
-            secs = max(0.0, float(seconds))
-        except (TypeError, ValueError):
-            return
-        if secs <= 0.0:
-            return
-        self.history[str(day)] = round(secs, 1)
-        self._save_history()
-
-    def _load_state(self) -> None:
-        """Gespeicherten Stand beim Start laden; fehlende/kaputte Datei => Defaults."""
-        try:
-            with open(self._state_path(), 'r', encoding='utf-8') as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        self.enabled = bool(data.get('enabled', True))
-        today = time.strftime('%Y-%m-%d')
-        if data.get('day') == today:
-            # Gleicher Tag: kumulierte Spielzeit übernehmen.
-            self.day = today
-            try:
-                self.total_today_s = max(0.0, float(data.get('total_play_seconds', 0.0)))
-            except (TypeError, ValueError):
-                self.total_today_s = 0.0
-        else:
-            # Gespeicherter Stand gehört zu einem früheren Tag: den Endstand
-            # in die Historie übernehmen, dann den Tageszähler zurücksetzen.
-            self._record_history_for(str(data.get('day')),
-                                     data.get('total_play_seconds'))
-            self.day = today
-            self.total_today_s = 0.0
-        # Einstellungen: fehlende Keys => Default; Werte clampen (Hand-Edit
-        # einer kaputten state.json soll nie außerhalb der Ranges landen).
-        saved_settings = data.get('settings')
-        if isinstance(saved_settings, dict):
-            merged: Dict[str, int] = dict(DEFAULT_SETTINGS)
-            for key, (_default, lo, hi) in SETTING_SPECS.items():
-                if key in saved_settings:
-                    merged[key] = self._clamp_value(saved_settings[key], lo, hi,
-                                                    _default)
-            self.settings = merged
-        break_start = data.get('breaking_start_wall')
-        if isinstance(break_start, (int, float)) and break_start > 0:
-            # Unterbrochene Pause über einen Plugin-Neustart hinweg fortführen;
-            # der erste Tick beendet sie, falls sie längst um ist.
-            self.state = STATE_BREAKING
-            self.break_start_wall = float(break_start)
+            return False
 
     @staticmethod
-    def _clamp_value(raw: Any, lo: int, hi: int, fallback: int) -> int:
-        """Einzelnen Einstellungs-Wert in [lo, hi] zwingen; unbrauchbar
-        (keine Zahl, NaN/inf) => fallback."""
+    def _pid_dirs(proc_root: str) -> List[str]:
         try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            return fallback
-        if not math.isfinite(val):
-            return fallback
-        return int(round(min(float(hi), max(float(lo), val))))
-
-    def _persist_state(self, now_wall: float) -> None:
-        """Status atomar als JSON schreiben (tmp-Datei + os.replace)."""
-        data: Dict[str, Any] = {
-            'day': self.day,
-            'total_play_seconds': round(self.total_today_s, 3),
-            'enabled': self.enabled,
-            'settings': dict(self.settings),
-        }
-        if self.state == STATE_BREAKING:
-            data['breaking_start_wall'] = self.break_start_wall
-        path = self._state_path()
-        tmp = path + '.tmp'
-        try:
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(data, f)
-            os.replace(tmp, path)  # atomar: nie eine halbe Datei hinterlassen
+            entries = list(os.scandir(proc_root))
         except OSError:
-            decky.logger.exception('ScreenTime: Konnte die Statusdatei nicht schreiben.')
+            return []
+        return [entry.path for entry in entries if entry.name.isdigit()]
 
-    def _maybe_persist(self, now_wall: float, force: bool = False) -> None:
-        """Debounce: höchstens alle 10 s schreiben; final in _unload erzwingen."""
-        if force or (now_wall - self._last_persist_wall) >= PERSIST_DEBOUNCE_S:
-            self._persist_state(now_wall)
-            self._last_persist_wall = now_wall
+    def _scan_scopes(self) -> Optional[Dict[str, Any]]:
+        for pid_dir in self._pid_dirs(self.proc_root):
+            try:
+                with open(os.path.join(pid_dir, "cgroup"), "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            match = self._SCOPE_RE.search(data)
+            if not match:
+                continue
+            appid = match.group(1).decode()
+            if appid in ("0", "1"):
+                continue
+            return {"appid": appid, "pid": os.path.basename(pid_dir), "source": "scope"}
+        return None
 
-    # --- Einstellungen (live gelesen, überall geclampt) ---
+    def _scan_reapers(self) -> Optional[Dict[str, Any]]:
+        for pid_dir in self._pid_dirs(self.proc_root):
+            try:
+                with open(os.path.join(pid_dir, "cmdline"), "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            appid = self._reaper_appid(data)
+            if appid and appid not in ("0", "1"):
+                return {"appid": appid, "pid": os.path.basename(pid_dir), "source": "reaper"}
+        return None
 
-    def _setting_s(self, key: str) -> float:
-        """Minuten-Einstellung in Sekunden."""
-        return float(self.settings.get(key, DEFAULT_SETTINGS[key])) * 60.0
-
-    def _warn_before_s(self) -> float:
-        return float(self.settings.get('warn_before_seconds',
-                                       DEFAULT_SETTINGS['warn_before_seconds']))
-
-    def _current_limit_s(self) -> float:
-        """Sitzungslänge: verkürzt, sobald das Tageslimit erreicht ist.
-
-        Live aus den Settings gelesen — Werte gelten sofort: Wird die
-        Sitzungslänge mitten in einer laufenden Sitzung unterschritten,
-        endet die Sitzung beim nächsten Tick (konsistent mit dem
-        bestehenden 2h-Cross-Trigger, der eine Sitzung ebenfalls mitten
-        drin beendet, wenn kumulativ das Tageslimit erreicht wird).
-        """
-        if self.total_today_s >= self._setting_s('daily_limit_minutes'):
-            return self._setting_s('reduced_session_minutes')
-        return self._setting_s('session_minutes')
-
-    # --- PIN-Handling (eigene Datei pin.json, atomar, stdlib-only) ---
-
-    def _pin_path(self) -> str:
-        return os.path.join(self._persist_dir(), PIN_FILE)
-
-    def _load_pin_file(self) -> Optional[Dict[str, Any]]:
-        """PIN-Datei lesen. Fehlt sie oder ist sie kaputt => None
-        (= kein PIN konfiguriert, Panel zeigt den Setup-Flow)."""
-        try:
-            with open(self._pin_path(), 'r', encoding='utf-8') as f:
-                data = json.load(f)
-        except (OSError, ValueError):
+    @classmethod
+    def _reaper_appid(cls, cmdline: bytes) -> Optional[str]:
+        if not cmdline:
             return None
+        argv = cmdline.split(b"\x00")
+        if not argv or os.path.basename(argv[0]) != b"reaper":
+            return None
+        for arg in argv[1:]:
+            match = cls._APPID_ARG_RE.match(arg)
+            if match:
+                return match.group(1).decode()
+        return None
+
+
+# --------------------------------------------------------------------------
+# PIN protection
+# --------------------------------------------------------------------------
+
+class PinManager:
+    """Optional 4-6 digit PIN protecting settings and the enable toggle."""
+
+    def __init__(self, path: str, now_fn=time.time):
+        self.path = path
+        self._now = now_fn
+        self.unlocked_until = 0.0
+        self.failed = 0
+        self.lockout_until = 0.0
+
+    @staticmethod
+    def valid_pin(pin: Any) -> bool:
+        return (
+            isinstance(pin, str)
+            and PIN_MIN_LEN <= len(pin) <= PIN_MAX_LEN
+            and pin.isdigit()
+        )
+
+    def _load(self) -> Optional[Dict[str, Any]]:
+        data = read_json(self.path)
         if not isinstance(data, dict):
             return None
-        if not data.get('pin_salt_b64') or not data.get('pin_hash_b64'):
+        if not data.get("salt_b64") or not data.get("hash_b64"):
             return None
         return data
 
-    def _save_pin_file(self, record: Dict[str, Any]) -> None:
-        """PIN-Datei atomar schreiben (tmp + os.replace)."""
-        path = self._pin_path()
-        tmp = path + '.tmp'
-        try:
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(record, f)
-            os.replace(tmp, path)
-        except OSError:
-            decky.logger.exception('ScreenTime: Konnte die PIN-Datei nicht schreiben.')
+    def _hash(self, pin: str, salt: bytes) -> bytes:
+        return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, PIN_ITERATIONS)
 
-    def _hash_pin(self, pin: str, salt: bytes) -> bytes:
-        return hashlib.pbkdf2_hmac('sha256', pin.encode('utf-8'), salt,
-                                   PIN_ITERATIONS)
-
-    @staticmethod
-    def _valid_pin_len(pin: Any) -> bool:
-        return isinstance(pin, str) and PIN_MIN_LEN <= len(pin) <= PIN_MAX_LEN
-
-    def _verify_pin(self, pin: str) -> bool:
-        """PIN gegen pin.json prüfen (constant-time Vergleich)."""
-        record = self._load_pin_file()
-        if record is None:
-            return False
-        try:
-            salt = base64.b64decode(record['pin_salt_b64'])
-            expected = base64.b64decode(record['pin_hash_b64'])
-        except (KeyError, TypeError, ValueError):
-            return False
-        return hmac.compare_digest(self._hash_pin(pin, salt), expected)
-
-    def _pin_record(self, pin: str, enabled: bool) -> Dict[str, Any]:
-        """Vollständiger pin.json-Satz inkl. Schutz-Flag — Flag und Hash
-        landen atomar in EINEM Schreibvorgang."""
-        salt = os.urandom(PIN_SALT_BYTES)
+    def _record(self, pin: str) -> Dict[str, Any]:
+        salt = os.urandom(16)
         return {
-            'pin_salt_b64': base64.b64encode(salt).decode('ascii'),
-            'pin_hash_b64': base64.b64encode(self._hash_pin(pin, salt)).decode('ascii'),
-            'iterations': PIN_ITERATIONS,
-            'created_at': time.time(),
-            'pin_enabled': bool(enabled),
+            "salt_b64": base64.b64encode(salt).decode("ascii"),
+            "hash_b64": base64.b64encode(self._hash(pin, salt)).decode("ascii"),
+            "iterations": PIN_ITERATIONS,
+            "created_at": self._now(),
         }
 
-    def _is_unlocked(self, now_wall: float) -> bool:
-        """Vorprüfung für jeden geschützten Call: PIN konfiguriert,
-        10-Min-Fenster offen und kein aktiver Lockout."""
-        if self._load_pin_file() is None:
-            return False
-        return now_wall < self.unlocked_until and now_wall >= self.lockout_until
+    def _write(self, record: Dict[str, Any]) -> bool:
+        return atomic_write_json(self.path, record)
 
-    def _pin_protection_active(self) -> bool:
-        """Effektiver PIN-Schutz: PIN vorhanden UND pin_enabled an.
-        Legacy-pin.json (pin_hash, aber kein pin_enabled-Feld) zählt wie in
-        v1.3.x als AKTIV (Feld-Default True beim Lesen) und wird beim nächsten
-        Schreiben explizit persistiert. Ohne pin_hash ist der Schutz AUS,
-        egal was das Feld sonst sagt."""
-        record = self._load_pin_file()
+    def has_pin(self) -> bool:
+        return self._load() is not None
+
+    def unlocked(self) -> bool:
+        return self._now() < self.unlocked_until
+
+    def can_change(self) -> bool:
+        """Settings may be changed when no PIN exists or the window is open."""
+        return (not self.has_pin()) or self.unlocked()
+
+    def touch(self) -> None:
+        if self.has_pin() and self.unlocked():
+            self.unlocked_until = self._now() + UNLOCK_WINDOW_S
+
+    def setup(self, pin: Any) -> bool:
+        if self.has_pin() or not self.valid_pin(pin):
+            return False
+        if not self._write(self._record(pin)):
+            return False
+        self.unlocked_until = self._now() + UNLOCK_WINDOW_S
+        return True
+
+    def verify(self, pin: Any) -> bool:
+        if not isinstance(pin, str):
+            return False
+        record = self._load()
         if record is None:
             return False
-        return bool(record.get('pin_enabled', True))
+        try:
+            salt = base64.b64decode(record["salt_b64"])
+            expected = base64.b64decode(record["hash_b64"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return hmac.compare_digest(self._hash(pin, salt), expected)
 
-    def _settings_allowed(self, now_wall: float) -> bool:
-        """Gate für Settings und Aktiv-Schalter: Bei ausgeschaltetem Schutz
-        sind alle Schreibzugriffe frei (kein Unlock nötig); sonst gilt das
-        Unlock-Fenster wie in v1.3.x."""
-        if not self._pin_protection_active():
-            return True
-        return self._is_unlocked(now_wall)
+    def unlock(self, pin: Any) -> bool:
+        now = self._now()
+        if now < self.lockout_until:
+            return False
+        if not self.verify(pin):
+            self.failed += 1
+            if self.failed >= MAX_FAILED_UNLOCK:
+                self.lockout_until = now + LOCKOUT_S
+                self.failed = 0
+            return False
+        self.failed = 0
+        self.unlocked_until = now + UNLOCK_WINDOW_S
+        return True
 
-    async def _tick_once(self) -> None:
-        now_wall = time.time()
-        now_mono = time.monotonic()
-        gap = now_wall - self.last_wall
-        delta_mono = max(0.0, now_mono - self.last_mono)
+    def lock(self) -> None:
+        self.unlocked_until = 0.0
 
-        # 1) Wake-Erkennung: Ein Wanduhr-Sprung > 30 s zwischen zwei Ticks
-        #    (klassisch — deckt auch manuelle Suspends ohne Plugin-Beteiligung
-        #    ab), ODER — nach einem eigenen suspend_now — ein Sprung > 5 s,
-        #    bei dem die monotonic-Uhr entsprechend weniger gelaufen ist: Die
-        #    Wanduhr lief weiter, während der Prozess eingefroren war. So
-        #    wird auch kurzes manuelles Aufwachen (< 30 s Schlaf, z. B. um
-        #    das Spiel zu pausieren) als Wake erkannt und der Wach-Zyklus
-        #    neu gestartet.
-        if gap > MANUAL_SUSPEND_GAP_S or (
-                self.suspend_pending
-                and gap - delta_mono > SUSPEND_WAKE_GAP_S):
-            # Wake erkannt: Suspend bestätigt — Versuchs-Marke für den
-            # neuen Wach-Zyklus freigeben.
-            self.suspend_pending = False
-            if self.state == STATE_PLAYING:
-                if self.warned:
-                    # Manueller Ruhemodus nach der Vorankündigung: Die Pause
-                    # beginnt zum Zeitpunkt der Suspension — die Schlafzeit
-                    # zählt mit zur Pause.
-                    self.state = STATE_BREAKING
-                    self.break_start_wall = self.last_wall
-                    self.awake_s = 0.0
-                    self.break_toast_shown = False
-                else:
-                    # Manueller Sleep vor der Warn-Marke: Sitzung verwerfen,
-                    # der Timer startet beim Aufwachen neu.
-                    self.session_s = 0.0
-                    self.warned = False
-            elif self.state == STATE_BREAKING:
-                # Nach dem Aufwachen: Wachzeit neu messen, Pause-Toast erneut zeigen.
-                self.awake_s = 0.0
-                self.break_toast_shown = False
+    def change(self, new_pin: Any) -> bool:
+        if not self.has_pin() or not self.unlocked() or not self.valid_pin(new_pin):
+            return False
+        if not self._write(self._record(new_pin)):
+            return False
+        self.touch()
+        return True
 
-        # Zeitmarker für den nächsten Tick nachziehen.
-        self.last_wall = now_wall
-        self.last_mono = now_mono
+    def remove(self) -> bool:
+        if not self.has_pin() or not self.unlocked():
+            return False
+        try:
+            os.remove(self.path)
+        except OSError:
+            decky.logger.exception("ScreenTime: could not remove PIN file")
+            return False
+        self.locked_reset()
+        return True
 
-        # 2) Datumswechsel: Tageszähler um Mitternacht zurücksetzen.
-        today = time.strftime('%Y-%m-%d')
-        if today != self.day:
-            # Tageswechsel: den alten Tagesstand in die Historie übernehmen,
-            # dann den Zähler um Mitternacht zurücksetzen.
-            self._record_history_for(self.day, self.total_today_s)
-            self.day = today
-            self.total_today_s = 0.0
+    def locked_reset(self) -> None:
+        self.unlocked_until = 0.0
+        self.failed = 0
+        self.lockout_until = 0.0
 
-        # 3) Deaktiviert: Zustandsmaschine ruhig lassen.
-        if not self.enabled:
-            return
+    def status(self) -> Dict[str, Any]:
+        now = self._now()
+        return {
+            "pin_set": self.has_pin(),
+            "unlocked": self.unlocked(),
+            "lockout_remaining_s": round(max(0.0, self.lockout_until - now), 1),
+        }
 
-        # 4) Spiel geschlossen, während eine Sitzung lief: Sitzung verwerfen.
-        #    (Eine laufende Pause läuft weiter, auch wenn das Spiel
-        #    geschlossen wird.)
-        if not self.game_running and self.state == STATE_PLAYING:
-            self.state = STATE_IDLE
+
+# --------------------------------------------------------------------------
+# Pure state machine (no I/O except persistence helpers)
+# --------------------------------------------------------------------------
+
+@dataclass
+class TickOutcome:
+    enforce: Optional[str] = None          # "break" | "locked" | None
+    enforce_remaining_s: float = 0.0
+    toasts: List[Dict[str, Any]] = field(default_factory=list)
+    clear_rtc: bool = False
+    important: bool = False
+
+
+class Tracker:
+    """Timer state machine driven by a once-per-second tick."""
+
+    def __init__(self, settings: Dict[str, Any], now_wall: Optional[float] = None):
+        if now_wall is None:
+            now_wall = time.time()
+        self.settings: Dict[str, Any] = dict(settings)
+        self.day: str = local_day(now_wall)
+        self.played_s: float = 0.0
+        self.session_s: float = 0.0
+        self.last_play_wall: float = 0.0
+        self.break_until: float = 0.0
+        self.session_warned: bool = False
+        self.daily_warned: bool = False
+        self._last_mono: Optional[float] = None
+        self._enabled_prev: bool = bool(self.settings.get("enabled", True))
+        self.last_game: bool = False
+        self.last_appid: Optional[str] = None
+
+    # ---- settings shortcuts ----
+    def _sec(self, key: str) -> float:
+        return float(self.settings.get(key, DEFAULT_SETTINGS[key])) * 60.0
+
+    def daily_limit_s(self) -> float:
+        return self._sec("daily_limit_min")
+
+    def session_limit_s(self) -> float:
+        return self._sec("session_min")
+
+    def break_s(self) -> float:
+        return self._sec("break_min")
+
+    def is_locked(self) -> bool:
+        return self.played_s > 0 and self.played_s >= self.daily_limit_s()
+
+    def is_breaking(self, now_wall: float) -> bool:
+        return self.break_until > now_wall
+
+    # ---- main tick ----
+    def tick(self, now_wall: float, now_mono: float, game_running: bool,
+             appid: Optional[str] = None) -> TickOutcome:
+        out = TickOutcome()
+        if self._last_mono is None:
+            delta = 0.0
+        else:
+            delta = max(0.0, min(now_mono - self._last_mono, MAX_TICK_DELTA_S))
+        self._last_mono = now_mono
+
+        # Day rollover (local midnight): reset the daily budget and pause lock.
+        day = local_day(now_wall)
+        if day != self.day:
+            self.day = day
+            self.played_s = 0.0
+            self.daily_warned = False
+            out.important = True
+
+        self.last_game = bool(game_running)
+        self.last_appid = appid
+
+        if not bool(self.settings.get("enabled", True)):
+            if self._enabled_prev:
+                # Plugin switched off: drop any active break/enforcement.
+                self.break_until = 0.0
+                self.session_s = 0.0
+                self.last_play_wall = 0.0
+                self.session_warned = False
+                out.clear_rtc = True
+                out.important = True
+            self._enabled_prev = False
+            return out
+        if not self._enabled_prev:
+            self._enabled_prev = True
+            self.last_play_wall = 0.0
+            out.important = True
+
+        limit_s = self.daily_limit_s()
+        session_s = self.session_limit_s()
+        break_s = self.break_s()
+        warn_s = float(self.settings.get("warn_sec", DEFAULT_SETTINGS["warn_sec"]))
+
+        # Daily limit always wins.
+        if self.is_locked():
+            if self.break_until:
+                self.break_until = 0.0
+                out.clear_rtc = True
+            if self.session_s or self.session_warned:
+                self.session_s = 0.0
+                self.session_warned = False
+                out.important = True
+            out.enforce = "locked"
+            out.enforce_remaining_s = max(0.0, next_midnight(now_wall) - now_wall)
+            out.important = True
+            return out
+
+        # Active forced break?
+        if self.break_until > 0.0:
+            if now_wall < self.break_until:
+                if game_running:
+                    out.enforce = "break"
+                    out.enforce_remaining_s = max(0.0, self.break_until - now_wall)
+                return out
+            # Break is over.
+            self.break_until = 0.0
             self.session_s = 0.0
-            self.warned = False
+            self.session_warned = False
+            out.clear_rtc = True
+            out.important = True
+            out.toasts.append({"code": "break_over"})
 
-        # 5) Zustandsmaschine
-        if self.state == STATE_BREAKING:
-            # Erzwungene Pause: zählt in Wanduhr ab der ersten Suspension.
-            # (Wird nie abgebrochen — auch nicht durch Entsperren; die Länge
-            # wird live aus den Settings gelesen.)
-            break_s = self._setting_s('break_minutes')
-            elapsed = now_wall - self.break_start_wall
-            if elapsed >= break_s:
-                # Pause vorüber: neue (evtl. verkürzte) Sitzung beginnen.
-                limit = self._current_limit_s()
-                self.state = STATE_PLAYING if self.game_running else STATE_IDLE
+        if not game_running:
+            # No game: a gap of at least one full break counts as a break.
+            if (self.session_s > 0.0 and self.last_play_wall > 0.0
+                    and (now_wall - self.last_play_wall) >= break_s):
                 self.session_s = 0.0
-                self.warned = False
-                # Pause-Ende: alle Pausen-Marker zurücksetzen.
-                self.suspend_pending = False
-                self.break_toast_shown = False
-                await decky.emit('break_over', int(limit // 60))
+                self.session_warned = False
+                out.important = True
+            return out
+
+        # Game running: the gap since the last tick with a game also counts.
+        if (self.session_s > 0.0 and self.last_play_wall > 0.0
+                and (now_wall - self.last_play_wall) >= break_s):
+            self.session_s = 0.0
+            self.session_warned = False
+            out.important = True
+
+        self.session_s += delta
+        self.played_s += delta
+        self.last_play_wall = now_wall
+
+        if self.played_s >= limit_s:
+            self.break_until = 0.0
+            self.session_s = 0.0
+            self.session_warned = False
+            out.clear_rtc = True
+            out.enforce = "locked"
+            out.enforce_remaining_s = max(0.0, next_midnight(now_wall) - now_wall)
+            out.important = True
+            return out
+
+        if self.session_s >= session_s:
+            self.break_until = now_wall + break_s
+            self.session_s = 0.0
+            self.session_warned = False
+            out.enforce = "break"
+            out.enforce_remaining_s = break_s
+            out.important = True
+            return out
+
+        if not self.session_warned and self.session_s >= session_s - warn_s:
+            self.session_warned = True
+            out.toasts.append({
+                "code": "warn_session",
+                "remaining_s": max(0.0, session_s - self.session_s),
+            })
+        if not self.daily_warned and self.played_s >= limit_s - warn_s:
+            self.daily_warned = True
+            out.toasts.append({
+                "code": "warn_daily",
+                "remaining_s": max(0.0, limit_s - self.played_s),
+            })
+        return out
+
+    # ---- persistence ----
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "day": self.day,
+            "played_s": round(self.played_s, 3),
+            "session_s": round(self.session_s, 3),
+            "last_play_wall": self.last_play_wall,
+            "break_until": self.break_until,
+            "session_warned": self.session_warned,
+            "daily_warned": self.daily_warned,
+        }
+
+    def restore(self, data: Any, now_wall: float) -> None:
+        if not isinstance(data, dict):
+            return
+        today = local_day(now_wall)
+        saved_day = data.get("day")
+        if saved_day == today:
+            self.day = today
+            self.played_s = _finite_nonneg(data.get("played_s"))
+            self.session_s = _finite_nonneg(data.get("session_s"))
+            self.last_play_wall = _finite_nonneg(data.get("last_play_wall"))
+            self.session_warned = bool(data.get("session_warned", False))
+            self.daily_warned = bool(data.get("daily_warned", False))
+            break_until = _finite_nonneg(data.get("break_until"))
+            self.break_until = break_until if break_until > now_wall else 0.0
+        else:
+            # Saved state belongs to an earlier day: keep only a break that is
+            # still running across midnight.
+            self.day = today
+            self.played_s = 0.0
+            self.session_s = 0.0
+            self.last_play_wall = 0.0
+            self.session_warned = False
+            self.daily_warned = False
+            break_until = _finite_nonneg(data.get("break_until"))
+            self.break_until = break_until if break_until > now_wall else 0.0
+
+
+# --------------------------------------------------------------------------
+# Decky plugin bridge
+# --------------------------------------------------------------------------
+
+class Plugin:
+    def __init__(self) -> None:
+        self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self.tracker: Optional[Tracker] = None
+        self.pin: Optional[PinManager] = None
+        self.detector = GameDetector()
+        self._now = time.time
+        self._mono = time.monotonic
+        self._task: Optional[asyncio.Task] = None
+        self._suspend_task: Optional[asyncio.Task] = None
+        self._suspend_in_flight = False
+        self._suspend_retry_at = 0.0
+        self._arm_kind: Optional[str] = None
+        self._arm_at = 0.0
+        self._rtc_armed_epoch = 0
+        self._last_persist_wall = 0.0
+        self._last_suspend_error = ""
+        self._game_appid: Optional[str] = None
+        self._unloaded = False
+
+    # ---- paths ----
+    @staticmethod
+    def _ensure_dir(path: str) -> str:
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            pass
+        return path
+
+    def _settings_dir(self) -> str:
+        base = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "") or os.path.join(
+            getattr(decky, "DECKY_HOME", "/tmp"), "settings", PLUGIN_ID)
+        return self._ensure_dir(base)
+
+    def _runtime_dir(self) -> str:
+        base = getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", "") or os.path.join(
+            getattr(decky, "DECKY_HOME", "/tmp"), "data", PLUGIN_ID)
+        return self._ensure_dir(base)
+
+    def _settings_path(self) -> str:
+        return os.path.join(self._settings_dir(), "settings.json")
+
+    def _state_path(self) -> str:
+        return os.path.join(self._runtime_dir(), "state.json")
+
+    def _pin_path(self) -> str:
+        return os.path.join(self._settings_dir(), "pin.json")
+
+    # ---- settings / state persistence ----
+    def _load_settings(self) -> None:
+        self.settings = sanitize_settings(read_json(self._settings_path()))
+        atomic_write_json(self._settings_path(), self.settings)
+
+    def _save_settings(self) -> None:
+        atomic_write_json(self._settings_path(), self.settings)
+
+    def _persist_state(self) -> None:
+        if self.tracker is None:
+            return
+        atomic_write_json(self._state_path(), self.tracker.to_dict())
+
+    def _maybe_persist(self, now: float, force: bool = False) -> None:
+        if force or (now - self._last_persist_wall) >= PERSIST_INTERVAL_S:
+            self._persist_state()
+            self._last_persist_wall = now
+
+    # ---- RTC wake alarm ----
+    def _arm_rtc(self, epoch: int) -> bool:
+        epoch = int(epoch)
+        if epoch <= time.time() + 10:
+            return False
+        try:
+            with open(RTC_WAKEALARM, "w") as handle:
+                handle.write("0\n")
+            time.sleep(0.05)
+            with open(RTC_WAKEALARM, "w") as handle:
+                handle.write(f"{epoch}\n")
+            self._rtc_armed_epoch = epoch
+            decky.logger.info("ScreenTime: RTC wake armed for %s",
+                              time.strftime("%H:%M:%S", time.localtime(epoch)))
+            return True
+        except OSError as exc:
+            decky.logger.warning("ScreenTime: could not arm RTC wake alarm: %s", exc)
+            return False
+
+    def _clear_rtc(self) -> None:
+        if not self._rtc_armed_epoch:
+            return
+        self._disarm_rtc_file()
+        self._rtc_armed_epoch = 0
+
+    @staticmethod
+    def _disarm_rtc_file() -> None:
+        try:
+            with open(RTC_WAKEALARM, "w") as handle:
+                handle.write("0\n")
+        except OSError:
+            pass
+
+    # ---- toasts ----
+    async def _emit_toast(self, title: str, body: str) -> None:
+        try:
+            await decky.emit("screentime:toast", {"title": title, "body": body})
+        except Exception:
+            decky.logger.exception("ScreenTime: could not emit toast")
+
+    async def _emit_outcome_toasts(self, toasts: List[Dict[str, Any]]) -> None:
+        for toast in toasts:
+            code = toast.get("code")
+            remaining = float(toast.get("remaining_s", 0.0) or 0.0)
+            if code == "warn_session":
+                secs = max(1, int(math.ceil(remaining)))
+                if secs >= 60:
+                    body = f"Pause in {max(1, int(math.ceil(secs / 60.0)))} Min."
+                else:
+                    body = f"Pause in {secs} Sekunden."
+                await self._emit_toast("ScreenTime", body)
+            elif code == "warn_daily":
+                mins = max(1, int(math.ceil(remaining / 60.0)))
+                await self._emit_toast("ScreenTime",
+                                       f"Tageslimit fast erreicht — noch {mins} Min.")
+            elif code == "break_over":
+                await self._emit_toast("ScreenTime", "Pause vorbei. Weiter geht's.")
+
+    # ---- suspend enforcement ----
+    async def _enforce(self, kind: str, remaining_s: float, now: float) -> None:
+        if self._suspend_in_flight:
+            return
+        if now < self._suspend_retry_at:
+            return
+        if self._arm_kind != kind:
+            self._arm_kind = kind
+            self._arm_at = now + GRACE_S
+            if kind == "break":
+                mins = max(1, int(math.ceil(remaining_s / 60.0)))
+                await self._emit_toast(
+                    "ScreenTime", f"Pause: {mins} Min. — Gerät wird gesperrt.")
             else:
-                self.awake_s += delta_mono
-                if self.awake_s >= TOAST_AFTER_WAKE_S and not self.break_toast_shown:
-                    # Nur kurz wach lassen, damit der Toast lesbar ist.
-                    self.break_toast_shown = True
-                    remaining_min = max(1, math.ceil((break_s - elapsed) / 60))
-                    await decky.emit('show_break_toast', remaining_min)
-                if (self.awake_s >= TOAST_AFTER_WAKE_S + RESUSPEND_AFTER_TOAST_S
-                        and not self.suspend_pending):
-                    # Erneut in den Ruhemodus — aber genau EIN Versuch pro
-                    # Wach-Zyklus (v1.5.6): Danach gilt der Versuch als
-                    # geglückt. Schlägt er tatsächlich fehl, bleibt das Gerät
-                    # die Pause über wach (der Toast oben informiert, ein
-                    # manuelles Sperren ist dann ok). Die früheren 5-s-Retries
-                    # hatten nach nicht erkannten Kurzwakes ein Wake/Suspend-
-                    # Hämmern verursacht — bewusst entfernt.
-                    self.suspend_pending = True
-                    await decky.emit('suspend_now')
-        elif self.game_running:
-            if self.state == STATE_IDLE:
-                self.state = STATE_PLAYING
-                self.session_s = 0.0
-                self.warned = False
-            if self.state == STATE_PLAYING:
-                # Nur Wachzeit zählen (monotonic friert beim Suspend ein).
-                total_before = self.total_today_s
-                self.session_s += delta_mono
-                self.total_today_s += delta_mono
-                limit = self._current_limit_s()
-                warn_before = self._warn_before_s()
-                daily_limit = self._setting_s('daily_limit_minutes')
-                if (not self.warned
-                        and (self.session_s >= limit - warn_before
-                             or (total_before < daily_limit
-                                 and (daily_limit - self.total_today_s) <= warn_before))):
-                    # Vorankündigung: kurz vor Sitzungsende oder kurz davor,
-                    # dass kumulativ das Tageslimit des Tages erreicht wird.
-                    self.warned = True
-                    await decky.emit('show_warning')
-                if (self.session_s >= limit
-                        or (total_before < daily_limit
-                            and self.total_today_s >= daily_limit)):
-                    # Sitzungsende — auch mitten in der Sitzung, wenn kumulativ
-                    # das Tageslimit erreicht wird ODER wenn die (jetzt
-                    # konfigurierbare) Sitzungslänge mitten in der Sitzung
-                    # unterschritten wird: Neue Werte gelten sofort, die
-                    # laufende Sitzung endet beim nächsten Tick.
-                    self.state = STATE_BREAKING
-                    self.break_start_wall = now_wall
-                    self.awake_s = 0.0
-                    self.break_toast_shown = False
-                    # Erster Suspend beim Sitzungsende — der EINZIGE Versuch
-                    # dieses Wach-Zyklus. Bestätigt ihn der nächste erkannte
-                    # Wake (> 30 s Sprung, oder > 5 s nach eigenem Versuch),
-                    # startet der neue Zyklus wieder mit Toast nach 20 s und
-                    # einem weiteren Versuch nach 10 s. Schlägt er fehl
-                    # (Gerät bleibt wach), gibt es KEINEN weiteren Versuch —
-                    # die Pause zählt in Wanduhr weiter (v1.5.6, bewusst).
-                    self.suspend_pending = True
-                    await decky.emit('suspend_now')
+                await self._emit_toast(
+                    "ScreenTime", "Tageslimit erreicht — gesperrt bis 0:00.")
+        if now >= self._arm_at and self._suspend_task is None:
+            if kind == "break" and self.tracker is not None:
+                self._arm_rtc(int(math.ceil(self.tracker.break_until)))
+            self._suspend_task = asyncio.create_task(self._suspend_once())
 
-        # 6) Persistenz (debounced, max. alle 10 s).
-        self._maybe_persist(now_wall)
+    async def _run_systemctl(self, args: List[str]) -> tuple:
+        proc = await asyncio.create_subprocess_exec(
+            SYSTEMCTL, *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        err = (stderr or b"").decode("utf-8", "replace").strip()[:200]
+        return proc.returncode, err
 
-    async def _tick_loop(self) -> None:
-        """Sekündlicher Hintergrund-Tick. Ein Fehler in einem einzelnen Tick
-        darf den Loop nicht beenden (try/except pro Iteration)."""
+    async def _suspend_once(self) -> None:
+        self._suspend_in_flight = True
+        self._arm_kind = None
+        self._arm_at = 0.0
+        t0_wall = self._now()
+        t0_mono = self._mono()
+        rc: Optional[int] = None
+        err = ""
+        try:
+            rc, err = await self._run_systemctl(["suspend"])
+            if rc != 0:
+                # A block inhibitor (e.g. a game or Steam download) must not
+                # defeat the limit; -i ignores block inhibitors.
+                rc2, err2 = await self._run_systemctl(["suspend", "-i"])
+                if rc2 == 0:
+                    rc, err = rc2, err2
+                else:
+                    err = (err or err2 or "systemctl suspend failed")[:200]
+        except Exception as exc:  # noqa: BLE001 - must never kill the loop
+            err = str(exc)[:200]
+        t1_wall = self._now()
+        t1_mono = self._mono()
+        # While the system is suspended, the wall clock advances but
+        # CLOCK_MONOTONIC does not.
+        slept = ((t1_wall - t0_wall) - (t1_mono - t0_mono)) > SLEPT_MIN_GAP_S
+        self._suspend_in_flight = False
+        self._suspend_task = None
+        if rc == 0 and slept:
+            self._suspend_retry_at = 0.0
+            self._last_suspend_error = ""
+            decky.logger.info("ScreenTime: woke after %.0f s suspend.",
+                              t1_wall - t0_wall)
+        else:
+            self._suspend_retry_at = self._now() + SUSPEND_RETRY_S
+            self._last_suspend_error = err or f"suspend rc={rc}, slept={slept}"
+            decky.logger.warning("ScreenTime: suspend failed (%s); retry in %.0f s.",
+                                 self._last_suspend_error, SUSPEND_RETRY_S)
+        self._maybe_persist(self._now(), force=True)
+
+    # ---- loop / lifecycle ----
+    async def _tick_once(self) -> None:
+        if self.tracker is None:
+            return
+        now_wall = self._now()
+        now_mono = self._mono()
+        appid = self.detector.detect()
+        self._game_appid = appid
+        out = self.tracker.tick(now_wall, now_mono, appid is not None, appid)
+        if out.toasts:
+            await self._emit_outcome_toasts(out.toasts)
+        if out.clear_rtc:
+            self._clear_rtc()
+        if out.enforce:
+            await self._enforce(out.enforce, out.enforce_remaining_s, now_wall)
+        else:
+            self._arm_kind = None
+            self._arm_at = 0.0
+        self._maybe_persist(now_wall, force=out.important)
+
+    async def _loop(self) -> None:
         while True:
             try:
                 await self._tick_once()
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                decky.logger.exception('ScreenTime: Fehler im Sekunden-Tick.')
-                # Zeitmarker nachziehen, damit die Fehlerpause nicht als
-                # Suspend/Wake missdeutet wird.
-                self.last_wall = time.time()
-                self.last_mono = time.monotonic()
+                decky.logger.exception("ScreenTime: tick failed")
             await asyncio.sleep(TICK_S)
 
-    # --- Lifecycle (vom Decky-Loader aufgerufen) ---
-
     async def _main(self) -> None:
-        """Beim Laden des Plugins: gespeicherten Stand laden, Tick-Loop starten."""
-        self.loop = asyncio.get_event_loop()
-        self.last_wall = time.time()
-        self.last_mono = time.monotonic()
-        self._load_state()
-        self._load_history()
+        self._load_settings()
+        now_wall = time.time()
+        self.tracker = Tracker(self.settings, now_wall=now_wall)
+        self.tracker.restore(read_json(self._state_path()), now_wall)
+        self.pin = PinManager(self._pin_path(), now_fn=self._now)
+        self._unloaded = False
+        if self.tracker.break_until <= now_wall:
+            # Drop a stale RTC alarm from an interrupted break (crash/update).
+            self._disarm_rtc_file()
         decky.logger.info(
-            'ScreenTime: Plugin geladen (aktiv=%s, Status=%s, heute gespielt: %.0f s).',
-            self.enabled, self.state, self.total_today_s,
+            "ScreenTime v2 loaded (enabled=%s, played=%.0fs, break_until=%s, pin=%s)",
+            self.settings.get("enabled"), self.tracker.played_s,
+            int(self.tracker.break_until), self.pin.has_pin(),
         )
-        self._tick_task = asyncio.create_task(self._tick_loop())
+        self._task = asyncio.create_task(self._loop())
 
     async def _unload(self) -> None:
-        """Beim Entladen: Tick-Loop sauber abbrechen, Stand final speichern."""
-        if self._tick_task is not None:
-            self._tick_task.cancel()
+        self._unloaded = True
+        if self._task is not None:
+            self._task.cancel()
             try:
-                await self._tick_task
-            except asyncio.CancelledError:
+                await self._task
+            except (asyncio.CancelledError, Exception):
                 pass
-            self._tick_task = None
-        now_wall = time.time()
-        self._persist_state(now_wall)
-        self._last_persist_wall = now_wall
-        decky.logger.info('ScreenTime: Plugin entladen.')
+            self._task = None
+        if self._suspend_task is not None:
+            self._suspend_task.cancel()
+            self._suspend_task = None
+        self._persist_state()
+        self._clear_rtc()
+        decky.logger.info("ScreenTime v2 unloaded.")
 
     async def _uninstall(self) -> None:
-        decky.logger.info('ScreenTime: Plugin deinstalliert.')
+        decky.logger.info("ScreenTime v2 uninstalled.")
 
-    # --- IPC (vom Frontend aufrufbar) ---
-
-    async def set_game_running(self, is_running: bool) -> None:
-        """Frontend meldet, ob gerade eine Steam-App (Spiel) läuft."""
-        self.game_running = bool(is_running)
-
-    async def pin_status(self) -> Dict[str, Any]:
-        """PIN-Zustand für das Panel (offen/lesend, alle 2 s gepollt)."""
-        now = time.time()
+    # ---- IPC ----
+    async def get_state(self) -> Dict[str, Any]:
+        now = self._now()
+        tr = self.tracker
+        enabled = bool(self.settings.get("enabled", True))
+        state = "idle"
+        break_remaining = 0.0
+        if enabled and tr is not None:
+            if tr.is_locked():
+                state = "locked"
+            elif tr.break_until > now:
+                state = "break"
+                break_remaining = max(0.0, tr.break_until - now)
+            elif self._game_appid is not None:
+                state = "playing"
+        pin_status = self.pin.status() if self.pin is not None else {
+            "pin_set": False, "unlocked": False, "lockout_remaining_s": 0.0}
+        session_limit_s = float(self.settings["session_min"]) * 60.0
+        session_remaining = 0.0
+        if tr is not None:
+            session_remaining = max(0.0, session_limit_s - tr.session_s)
         return {
-            'configured': self._load_pin_file() is not None,
-            'enabled': self._pin_protection_active(),
-            'unlocked': self._is_unlocked(now),
-            'lockout_remaining_s': round(max(0.0, self.lockout_until - now), 1),
+            "enabled": enabled,
+            "state": state,
+            "game_running": self._game_appid is not None,
+            "game_appid": self._game_appid or "",
+            "played_today_s": round(tr.played_s, 1) if tr is not None else 0.0,
+            "daily_limit_s": float(self.settings["daily_limit_min"]) * 60.0,
+            "session_s": round(tr.session_s, 1) if tr is not None else 0.0,
+            "session_min": int(self.settings["session_min"]),
+            "break_min": int(self.settings["break_min"]),
+            "daily_limit_min": int(self.settings["daily_limit_min"]),
+            "warn_sec": int(self.settings["warn_sec"]),
+            "session_remaining_s": round(session_remaining, 1),
+            "break_remaining_s": round(break_remaining, 1),
+            "seconds_until_midnight": round(max(0.0, next_midnight(now) - now), 1),
+            "today": tr.day if tr is not None else local_day(now),
+            "pin_set": pin_status["pin_set"],
+            "unlocked": pin_status["unlocked"],
+            "lockout_remaining_s": pin_status["lockout_remaining_s"],
+            "suspend_in_flight": self._suspend_in_flight,
+            "suspend_error": self._last_suspend_error,
+            "rtc_wake_supported": os.path.exists(RTC_WAKEALARM),
         }
+
+    async def set_settings(self, patch: Any) -> bool:
+        if not isinstance(patch, dict) or self.tracker is None or self.pin is None:
+            return False
+        if not self.pin.can_change():
+            return False
+        allowed = {key: value for key, value in patch.items() if key in SETTING_RANGES}
+        if not allowed:
+            return True
+        self.settings = sanitize_settings(allowed, base=self.settings)
+        self.tracker.settings = self.settings
+        self.pin.touch()
+        self._save_settings()
+        self._maybe_persist(time.time(), force=True)
+        return True
+
+    async def set_enabled(self, enabled: Any) -> bool:
+        if self.tracker is None or self.pin is None:
+            return False
+        if not self.pin.can_change():
+            return False
+        self.settings["enabled"] = bool(enabled)
+        self.tracker.settings = self.settings
+        self.pin.touch()
+        self._save_settings()
+        self._maybe_persist(time.time(), force=True)
+        decky.logger.info("ScreenTime: enabled=%s", self.settings["enabled"])
+        return True
 
     async def setup_pin(self, pin: Any) -> bool:
-        """Erste PIN festlegen — nur solange noch keine existiert."""
-        if self._load_pin_file() is not None or not self._valid_pin_len(pin):
+        if self.pin is None:
             return False
-        # Wie in v1.3.x: Eine frisch eingerichtete PIN schützt sofort
-        # (pin_enabled wird atomar mitgeschrieben; abschaltbar nur per
-        # Entsperren über set_pin_protection).
-        self._save_pin_file(self._pin_record(pin, enabled=True))
-        # Bewusst NUR die Tatsache loggen: Klartext-PIN und Hash dürfen
-        # nie in Logzeilen landen.
-        decky.logger.info('ScreenTime: PIN eingerichtet.')
-        return True
+        ok = self.pin.setup(pin if isinstance(pin, str) else "")
+        if ok:
+            decky.logger.info("ScreenTime: PIN configured.")
+        return ok
 
     async def unlock(self, pin: Any) -> bool:
-        """Entsperren. 5 Fehlversuche => 60 s Lockout; Erfolg resettet den
-        Fehlversuch-Zähler und öffnet das 10-Min-Fenster."""
-        now = time.time()
-        if now < self.lockout_until:
-            return False  # Lockout aktiv
-        if not isinstance(pin, str) or not self._verify_pin(pin):
-            self.failed_unlocks += 1
-            if self.failed_unlocks >= MAX_FAILED_UNLOCK:
-                self.lockout_until = now + LOCKOUT_S
-                # Zähler in die Sperr-Phase gefaltet: nach Ablauf gibt es
-                # wieder 5 frische Versuche.
-                self.failed_unlocks = 0
+        if self.pin is None:
             return False
-        self.failed_unlocks = 0
-        self.unlocked_until = now + UNLOCK_TIMEOUT_S
-        return True
+        return self.pin.unlock(pin if isinstance(pin, str) else "")
 
     async def lock(self) -> None:
-        """Manuell sperren (offen; wirft das Unlock-Fenster sofort zu)."""
-        self.unlocked_until = 0.0
+        if self.pin is not None:
+            self.pin.lock()
 
-    async def set_pin(self, current_pin: Any, new_pin: Any) -> bool:
-        """PIN ändern — braucht ein offenes Unlock-Fenster UND die korrekte
-        aktuelle PIN."""
-        if not self._is_unlocked(time.time()):
+    async def change_pin(self, new_pin: Any) -> bool:
+        if self.pin is None:
             return False
-        if not isinstance(current_pin, str) or not self._verify_pin(current_pin):
+        ok = self.pin.change(new_pin if isinstance(new_pin, str) else "")
+        if ok:
+            decky.logger.info("ScreenTime: PIN changed.")
+        return ok
+
+    async def remove_pin(self) -> bool:
+        if self.pin is None:
             return False
-        if not self._valid_pin_len(new_pin):
-            return False
-        # pin_enabled des bisherigen Satzes übernehmen (Legacy-Sätze ohne
-        # Feld zählen als aktiv und werden hiermit explizit persistiert).
-        enabled = self._pin_protection_active()
-        self._save_pin_file(self._pin_record(new_pin, enabled))
-        # Geschützte Aktion: 10-Min-Frist neu setzen.
-        self.unlocked_until = time.time() + UNLOCK_TIMEOUT_S
-        decky.logger.info('ScreenTime: PIN geändert.')
-        return True
-
-    async def get_pin_protection(self) -> Dict[str, Any]:
-        """Schutz-Zustand für das Panel (offen/lesend): enabled = effektiver
-        Schutz, pin_set = PIN vorhanden, unlocked = Unlock-Fenster offen."""
-        now = time.time()
-        return {
-            'enabled': self._pin_protection_active(),
-            'pin_set': self._load_pin_file() is not None,
-            'unlocked': self._is_unlocked(now),
-        }
-
-    async def set_pin_protection(self, enabled: Any, pin: Any = None) -> Dict[str, Any]:
-        """PIN-Schutz an-/ausschalten (v1.4).
-
-        Aktivieren ist ohne Unlock erlaubt. Existiert noch keine PIN, MUSS
-        eine gültige PIN (4–8 Zeichen) mitgegeben werden — sie wird atomar
-        zusammen mit dem Flag in pin.json gespeichert. Deaktivieren geht nur
-        mit offenem Unlock-Fenster, sonst Fehler 'locked' (das Frontend
-        zeigt dann 'Erst entsperren')."""
-        now = time.time()
-        record = self._load_pin_file()
-        if enabled:
-            if record is None:
-                # Keine PIN vorhanden: pin muss mitkommen und gültig sein.
-                if not self._valid_pin_len(pin):
-                    error = 'invalid_pin' if pin is not None else 'pin_required'
-                    return {'success': False, 'error': error}
-                self._save_pin_file(self._pin_record(pin, enabled=True))
-                decky.logger.info('ScreenTime: PIN-Schutz mit neuer PIN aktiviert.')
-            elif record.get('pin_enabled') is not True:
-                # PIN vorhanden: nur das Flag setzen. Legacy-Sätze ohne Feld
-                # werden dabei explizit persistiert ('beim nächsten Schreiben').
-                new_record = dict(record)
-                new_record['pin_enabled'] = True
-                self._save_pin_file(new_record)
-                decky.logger.info('ScreenTime: PIN-Schutz aktiviert.')
-            return {'success': True}
-        # Deaktivieren: NUR mit gültigem Unlock-Fenster. Ist der Schutz
-        # bereits aus (keine PIN oder Flag aus), ist es ein Noop => Erfolg,
-        # ohne dass ein Unlock verlangt wird (nichts wird geändert).
-        if not self._pin_protection_active() or record is None:
-            return {'success': True}
-        if not self._is_unlocked(now):
-            return {'success': False, 'error': 'locked'}
-        new_record = dict(record)
-        new_record['pin_enabled'] = False
-        self._save_pin_file(new_record)
-        decky.logger.info('ScreenTime: PIN-Schutz deaktiviert.')
-        return {'success': True}
-
-    _WEEKDAYS_DE = ('Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So')
-
-    async def get_history(self) -> Dict[str, Any]:
-        """Spielzeit der letzten 7 Kalendertage (offen/lesend, nicht PIN-gated).
-
-        Liefert die Tage absteigend (heute zuerst) mit deutschem
-        Wochentags-Kürzel; der heutige Tag kommt live aus dem Zähler."""
-        days = []
-        try:
-            base = time.mktime(time.strptime(self.day, '%Y-%m-%d'))
-        except (TypeError, ValueError):
-            base = time.time()
-        for offset in range(0, 7):
-            day = time.strftime('%Y-%m-%d', time.localtime(base - offset * 86400))
-            if day == self.day:
-                minutes = int(round(self.total_today_s / 60.0))
-                label = 'Heute'
-            else:
-                minutes = int(round(self.history.get(day, 0.0) / 60.0))
-                try:
-                    wday = time.strptime(day, '%Y-%m-%d').tm_wday  # 0=Montag
-                    label = self._WEEKDAYS_DE[wday]
-                except (TypeError, ValueError):
-                    label = ''
-            days.append({'date': day, 'day_label': label, 'minutes': minutes})
-        return {'days': days}
-
-    async def get_settings(self) -> Dict[str, Any]:
-        """Aktuelle Einstellungen (offen/lesend, für die Slider-Anzeige)."""
-        return dict(self.settings)
-
-    async def set_settings(self, settings: Any) -> Dict[str, Any]:
-        """Einstellungen ändern (geschützt bei aktivem PIN-Schutz). Jeder Wert
-        wird serverseitig geclampt — das Backend vertraut den Frontend-Angaben
-        nie. Gesperrt (oder ungültiges Argument) => leeres dict; bei
-        ausgeschaltetem Schutz ohne Unlock frei."""
-        now = time.time()
-        if not self._settings_allowed(now):
-            return {}
-        if not isinstance(settings, dict):
-            return {}
-        accepted: Dict[str, int] = {}
-        for key, (_default, lo, hi) in SETTING_SPECS.items():
-            # Aktueller Wert als Fallback: ungültige Mitgaben ändern nichts,
-            # nicht mitgeschickte Keys bleiben unverändert.
-            current = self._clamp_value(self.settings.get(key, _default), lo, hi,
-                                        _default)
-            if key in settings:
-                accepted[key] = self._clamp_value(settings[key], lo, hi, current)
-            else:
-                accepted[key] = current
-        self.settings = accepted
-        if self._is_unlocked(now):
-            # Geschützte Aktion: 10-Min-Frist neu setzen — aber nur, wenn
-            # wirklich ein Fenster offen war. Bei ausgeschaltetem Schutz darf
-            # ein Settings-Write kein Fenster 'gratis' öffnen, sonst wäre
-            # set_pin ohne Entsperren erreichbar.
-            self.unlocked_until = now + UNLOCK_TIMEOUT_S
-        # Einstellungen sind selten — sofort sichern statt auf den Debounce
-        # zu warten (wie bei set_enabled).
-        self._persist_state(now)
-        self._last_persist_wall = now
-        return dict(accepted)
-
-    async def set_enabled(self, enabled: bool) -> bool:
-        """Plugin aktivieren/deaktivieren (wird persistiert).
-        Geschützt bei aktivem PIN-Schutz: braucht ein offenes Unlock-Fenster,
-        sonst False; bei ausgeschaltetem Schutz frei."""
-        if not self._settings_allowed(time.time()):
-            return False
-        self.enabled = bool(enabled)
-        decky.logger.info('ScreenTime: Aktiv=%s.', self.enabled)
-        # Aktivierungs-Änderung sofort sichern, nicht erst nach dem Debounce.
-        now_wall = time.time()
-        self._persist_state(now_wall)
-        self._last_persist_wall = now_wall
-        if self._is_unlocked(now_wall):
-            # Geschützte Aktion: Frist neu setzen — nur bei offenem Fenster
-            # (siehe set_settings: kein Gratis-Unlock bei Schutz aus).
-            self.unlocked_until = now_wall + UNLOCK_TIMEOUT_S
-        return True
-
-    async def get_state(self) -> Dict[str, Any]:
-        """Aktueller Status für das QAM-Panel (wird alle 2 s gepollt)."""
-        limit = self._current_limit_s()
-        now_wall = time.time()
-        if self.state == STATE_PLAYING:
-            session_remaining_s = max(0.0, limit - self.session_s)
-        else:
-            session_remaining_s = 0.0
-        if self.state == STATE_BREAKING:
-            break_remaining_s = max(0.0, self._setting_s('break_minutes')
-                                    - (now_wall - self.break_start_wall))
-        else:
-            break_remaining_s = 0.0
-        return {
-            'enabled': self.enabled,
-            'state': self.state,
-            'game_running': self.game_running,
-            'session_remaining_s': round(session_remaining_s, 1),
-            'break_remaining_s': round(break_remaining_s, 1),
-            'total_play_min_today': int(round(self.total_today_s / 60.0)),
-            'limit_min': int(limit // 60),
-            'pin_configured': self._load_pin_file() is not None,
-            'pin_unlocked': self._is_unlocked(now_wall),
-        }
+        ok = self.pin.remove()
+        if ok:
+            decky.logger.info("ScreenTime: PIN removed.")
+        return ok
