@@ -494,6 +494,20 @@ class PluginTests(unittest.TestCase):
         self.run_async(self.plugin.set_settings({"session_min": "junk"}))
         self.assertEqual(self.plugin.settings["session_min"], before["session_min"])
 
+    def test_decky_style_import_without_sys_modules(self):
+        # Decky's SandboxedPlugin exec_module()s main.py as "_" without
+        # registering it in sys.modules. A module that relies on being in
+        # sys.modules (e.g. @dataclass with postponed annotations) would fail
+        # to import and leave the plugin frontend stuck on "Lade Status ...".
+        spec = importlib.util.spec_from_file_location(
+            "_decky_import_test", os.path.join(ROOT, "main.py"))
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertTrue(hasattr(module, "Plugin"))
+        instance = module.Plugin()
+        self.assertTrue(hasattr(instance, "get_state"))
+
     def test_enforce_arms_toast_then_suspends(self):
         plugin = self.plugin
         plugin.tracker.played_s = 0.0

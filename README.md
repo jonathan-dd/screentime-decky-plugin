@@ -59,7 +59,7 @@ Der PIN ist eine Hürde gegen schnelles Austricksen im QAM, kein Schutz gegen Ro
 ```sh
 pnpm install
 pnpm run build          # Frontend -> dist/index.js
-python3 -m unittest discover -s tests -v   # Backend-Tests (48 Tests)
+python3 -m unittest discover -s tests -v   # Backend-Tests (49 Tests)
 ```
 
 Dateien:

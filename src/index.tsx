@@ -80,6 +80,7 @@ const messageStyle: React.CSSProperties = {
 const ScreenTimePanel = () => {
     const visible = useQuickAccessVisible();
     const [state, setState] = useState<PluginState | null>(null);
+    const [loadError, setLoadError] = useState(false);
     const [pinInput, setPinInput] = useState("");
     const [newPin, setNewPin] = useState("");
     const [message, setMessage] = useState("");
@@ -87,8 +88,10 @@ const ScreenTimePanel = () => {
     const refresh = useCallback(async () => {
         try {
             setState(await getState());
+            setLoadError(false);
         } catch {
             // Backend startet evtl. gerade — der nächste Poll versucht es erneut.
+            setLoadError(true);
         }
     }, []);
 
@@ -140,7 +143,11 @@ const ScreenTimePanel = () => {
         return (
             <PanelSection title="ScreenTime">
                 <PanelSectionRow>
-                    <div style={subStyle}>Lade Status …</div>
+                    <div style={subStyle}>
+                        {loadError
+                            ? "Backend antwortet nicht — Plugin-Log in Decky prüfen."
+                            : "Lade Status …"}
+                    </div>
                 </PanelSectionRow>
             </PanelSection>
         );

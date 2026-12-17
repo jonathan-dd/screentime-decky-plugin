@@ -18,8 +18,6 @@ Tracks daily play time and enforces breaks by suspending the Steam Deck:
   every wake, no automatic wake).
 """
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import datetime
