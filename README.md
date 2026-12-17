@@ -27,7 +27,7 @@ Steam-Menü, Store, YouTube, Desktop-Anwendungen und Nicht-Steam-Programme (Emul
 - Ist die Session voll: Toast, dann wird das Gerät nach 4 Sekunden suspendiert. Es gibt **keinen RTC-Weckalarm** – die Deck wacht nicht von selbst auf. Du schaltest sie selbst wieder ein:
   - Läuft die Pause noch, erscheint ein Toast mit der Restzeit und das Gerät wird nach 4 Sekunden erneut suspendiert. Das wiederholt sich, bis die Pausenzeit (Wanduhr) abgelaufen ist.
   - Ist die Pause abgelaufen, läuft das Spiel direkt weiter. Lässt du die Deck aus, bleibt sie einfach aus – die Pause läuft in Wanduhrzeit weiter und ist beim nächsten Einschalten vorbei.
-- Läuft während der Pause gar kein Spiel (z. B. du bist im Desktop Mode), wird nicht suspendiert; ein Spielstart während der Pause löst die Pause-Sperre aus.
+- Die Pause gilt für das ganze Gerät und für die volle Pausenzeit: Wird die Deck während der Pause eingeschaltet, wird sie nach 4 Sekunden erneut suspendiert — auch wenn das Spiel inzwischen beendet wurde. Die Pause lässt sich also nicht durch Schließen des Spiels abbrechen.
 - Pausenzeit und Tageslimit laufen in Wanduhrzeit (Schlafzeit zählt mit), Spielzeit in Wachzeit (`CLOCK_MONOTONIC`, Suspend zählt nicht).
 
 ### Tageslimit
@@ -59,7 +59,7 @@ Der PIN ist eine Hürde gegen schnelles Austricksen im QAM, kein Schutz gegen Ro
 ```sh
 pnpm install
 pnpm run build          # Frontend -> dist/index.js
-python3 -m unittest discover -s tests -v   # Backend-Tests (37 Tests)
+python3 -m unittest discover -s tests -v   # Backend-Tests (48 Tests)
 ```
 
 Dateien:

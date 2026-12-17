@@ -1,6 +1,6 @@
 {
   "name": "screentime-decky-plugin",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "ScreenTime v2: enforced play sessions and a daily play limit for the Steam Deck (Decky Loader).",
   "type": "module",
   "scripts": {

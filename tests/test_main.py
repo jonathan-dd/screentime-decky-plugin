@@ -112,12 +112,13 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(out.enforce, "break")
         self.assertAlmostEqual(out.enforce_remaining_s, 40.0, delta=2.0)
 
-    def test_break_allows_non_game_use(self):
+    def test_break_enforced_without_game(self):
         sim = Sim()
         sim.step(seconds=60)
         self.assertEqual(sim.out.enforce, "break")
+        # Quitting the game does not cancel a break that already started.
         out = sim.step(game=False, seconds=10)
-        self.assertIsNone(out.enforce)
+        self.assertEqual(out.enforce, "break")
         self.assertTrue(sim.tr.is_breaking(sim.wall))
         toasts = []
         for _ in range(55):
@@ -203,6 +204,20 @@ class TrackerTests(unittest.TestCase):
             toasts.extend(out.toasts)
         self.assertEqual(sum(1 for t in toasts if t["code"] == "warn_session"), 1)
 
+    def test_warn_sec_is_clamped_to_half_the_phase(self):
+        settings = dict(SETTINGS_FAST)
+        settings.update({"session_min": 5, "break_min": 5, "warn_sec": 300})
+        sim = Sim(settings)
+        out = sim.step(seconds=1)
+        self.assertFalse(any(t["code"] == "warn_session" for t in out.toasts))
+        toasts = []
+        for _ in range(148):
+            out = sim.step(seconds=1)
+            toasts.extend(out.toasts)
+        self.assertEqual(toasts, [])  # 149 s: half of 5 min not reached yet
+        out = sim.step(seconds=1)
+        self.assertTrue(any(t["code"] == "warn_session" for t in out.toasts))
+
     def test_persistence_roundtrip(self):
         sim = Sim()
         sim.step(seconds=42)
@@ -239,6 +254,21 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(tr.played_s, 0.0)
         self.assertEqual(tr.break_until, 0.0)
 
+    def test_absurd_state_is_bounded(self):
+        now = 1_800_000_000.0
+        tr = main.Tracker(dict(SETTINGS_FAST), now_wall=now)
+        tr.restore({
+            "day": main.local_day(now),
+            "played_s": 10 ** 400,
+            "session_s": 1e100,
+            "last_play_wall": now + 10 ** 9,
+            "break_until": now + 10 ** 9,
+        }, now)
+        self.assertEqual(tr.played_s, 0.0)
+        self.assertEqual(tr.session_s, 7.0 * 24.0 * 3600.0)
+        self.assertEqual(tr.last_play_wall, now)
+        self.assertEqual(tr.break_until, 0.0)
+
 
 class SettingsTests(unittest.TestCase):
     def test_sanitize_clamps_and_defaults(self):
@@ -262,6 +292,18 @@ class SettingsTests(unittest.TestCase):
         s = main.sanitize_settings({"session_min": 25}, base=base)
         self.assertEqual(s["daily_limit_min"], 150)
         self.assertEqual(s["session_min"], 25)
+
+    def test_enabled_strings_are_parsed_strictly(self):
+        self.assertFalse(main.sanitize_settings({"enabled": "false"})["enabled"])
+        self.assertTrue(main.sanitize_settings({"enabled": "TRUE"})["enabled"])
+        base = main.sanitize_settings({"enabled": True})
+        self.assertTrue(main.sanitize_settings({"enabled": 0}, base=base)["enabled"])
+        self.assertTrue(main.sanitize_settings({"enabled": "0"}, base=base)["enabled"])
+
+    def test_huge_numbers_do_not_crash(self):
+        s = main.sanitize_settings({"session_min": 10 ** 400})
+        self.assertEqual(s["session_min"], 20)
+        self.assertEqual(main.clamp_int(float("inf"), 1, 10, 5), 5)
 
     def test_next_midnight(self):
         ts = 1_800_000_000.0
@@ -320,6 +362,18 @@ class DetectorTests(unittest.TestCase):
         self._write(root, 43, "cgroup", b"0::/app-steam-app222-43.scope\n")
         self.assertEqual(detector.detect(), "222")
 
+    def test_idle_scans_are_throttled(self):
+        root = self._make_proc()
+        clock = {"mono": 100.0}
+        detector = main.GameDetector(proc_root=root, idle_interval_s=2.0,
+                                     mono_fn=lambda: clock["mono"])
+        self.assertIsNone(detector.detect())
+        self._write(root, 42, "cgroup", b"0::/app-steam-app333-42.scope\n")
+        # Same monotonic time: idle throttle skips the scan.
+        self.assertIsNone(detector.detect())
+        clock["mono"] += 2.0
+        self.assertEqual(detector.detect(), "333")
+
 
 class PinTests(unittest.TestCase):
     def setUp(self):
@@ -376,6 +430,11 @@ class PinTests(unittest.TestCase):
         self.pin.lock()
         self.assertFalse(self.pin.unlock("0000"))
         self.assertFalse(self.pin.unlocked())
+
+    def test_ascii_digits_only(self):
+        for pin in ("１２３４", "١٢٣٤", "12²4", "12 34", "12\n34", "٢٠٢٤"):
+            self.assertFalse(main.PinManager.valid_pin(pin))
+        self.assertTrue(main.PinManager.valid_pin("0042"))
 
 
 class PluginTests(unittest.TestCase):
@@ -538,6 +597,87 @@ class PluginTests(unittest.TestCase):
         plugin.tracker.settings["enabled"] = False
         state = self.run_async(plugin.get_state())
         self.assertEqual(state["state"], "idle")
+
+    def test_quick_wake_counts_as_successful_suspend(self):
+        plugin = self.plugin
+        clock = {"wall": 30_000.0, "mono": 700.0}
+
+        async def fake_systemctl(args):
+            # Device really slept, but user woke it after 2 seconds.
+            clock["wall"] += 2.0
+            clock["mono"] += 0.2
+            return 0, ""
+
+        plugin._run_systemctl = fake_systemctl
+        plugin._now = lambda: clock["wall"]
+        plugin._mono = lambda: clock["mono"]
+        plugin._maybe_persist = lambda *args, **kwargs: None
+        self.run_async(plugin._suspend_once())
+        self.assertEqual(plugin._suspend_retry_at, 0.0)
+        self.assertEqual(plugin._last_suspend_error, "")
+
+    def test_systemctl_timeout_is_bounded_and_kills_child(self):
+        plugin = self.plugin
+        script_dir = tempfile.mkdtemp(prefix="st-bin-")
+        script = os.path.join(script_dir, "fake-systemctl")
+        pid_file = os.path.join(script_dir, "pid")
+        with open(script, "w") as handle:
+            handle.write("#!/bin/sh\n"
+                         "echo $$ > " + pid_file + "\n"
+                         "sleep 30\n")
+        os.chmod(script, 0o755)
+        old_cmd = main.SYSTEMCTL
+        old_timeout = main.SYSTEMCTL_TIMEOUT_S
+        main.SYSTEMCTL = script
+        main.SYSTEMCTL_TIMEOUT_S = 0.3
+        try:
+            rc, err = self.run_async(plugin._run_systemctl(["suspend"]))
+        finally:
+            main.SYSTEMCTL = old_cmd
+            main.SYSTEMCTL_TIMEOUT_S = old_timeout
+        self.assertIsNone(rc)
+        self.assertIn("timed out", err)
+        with open(pid_file) as handle:
+            pid = int(handle.read().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_settings_change_resets_warning_flags(self):
+        plugin = self.plugin
+        plugin.tracker.session_warned = True
+        plugin.tracker.daily_warned = True
+        self.assertTrue(self.run_async(plugin.set_settings({"session_min": 25})))
+        self.assertFalse(plugin.tracker.session_warned)
+        self.assertTrue(plugin.tracker.daily_warned)
+        self.assertTrue(self.run_async(plugin.set_settings({"daily_limit_min": 150})))
+        self.assertFalse(plugin.tracker.daily_warned)
+        plugin.tracker.session_warned = True
+        self.assertTrue(self.run_async(plugin.set_settings({"warn_sec": 120})))
+        self.assertFalse(plugin.tracker.session_warned)
+
+    def test_suspend_error_cleared_when_enforcement_ends(self):
+        plugin = self.plugin
+        plugin._last_suspend_error = "boom"
+        clock = {"wall": 40_000.0, "mono": 800.0}
+        plugin._now = lambda: clock["wall"]
+        plugin._mono = lambda: clock["mono"]
+        plugin.tracker = main.Tracker(plugin.settings, now_wall=clock["wall"])
+        plugin.tracker._last_mono = clock["mono"]
+
+        class Detector:
+            def detect(self):
+                return None
+
+        plugin.detector = Detector()
+        plugin._maybe_persist = lambda *args, **kwargs: None
+
+        async def scenario():
+            clock["wall"] += 1.0
+            clock["mono"] += 1.0
+            await plugin._tick_once()
+            self.assertEqual(plugin._last_suspend_error, "")
+
+        self.run_async(scenario())
 
 
 class IntegrationTests(unittest.TestCase):

@@ -30,6 +30,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -43,6 +44,7 @@ GRACE_S = 4.0            # awake time before a forced suspend (toast readable)
 SUSPEND_RETRY_S = 20.0   # backoff when systemctl suspend fails
 PERSIST_INTERVAL_S = 5.0
 SLEPT_MIN_GAP_S = 5.0    # wall-clock minus monotonic gap => device slept
+SYSTEMCTL_TIMEOUT_S = 60.0  # awake time only (loop clock is monotonic)
 
 SYSTEMCTL = shutil.which("systemctl") or "/usr/bin/systemctl"
 
@@ -89,7 +91,7 @@ def clamp_int(raw: Any, lo: int, hi: int, fallback: int) -> int:
     """Clamp a numeric setting into [lo, hi]; nonsense keeps the fallback."""
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return int(fallback)
     if not math.isfinite(value):
         return int(fallback)
@@ -102,7 +104,12 @@ def sanitize_settings(raw: Any, base: Optional[Dict[str, Any]] = None) -> Dict[s
     if not isinstance(raw, dict):
         return out
     if "enabled" in raw:
-        out["enabled"] = bool(raw["enabled"])
+        value = raw["enabled"]
+        if isinstance(value, bool):
+            out["enabled"] = value
+        elif isinstance(value, str) and value.strip().lower() in ("true", "false"):
+            out["enabled"] = value.strip().lower() == "true"
+        # anything else keeps the previous value instead of bool("false") == True
     for key, (lo, hi) in SETTING_RANGES.items():
         if key in raw:
             fallback = out.get(key, DEFAULT_SETTINGS[key])
@@ -113,7 +120,7 @@ def sanitize_settings(raw: Any, base: Optional[Dict[str, Any]] = None) -> Dict[s
 def _finite_nonneg(value: Any, fallback: float = 0.0) -> float:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     if not math.isfinite(number) or number < 0.0:
         return fallback
@@ -158,19 +165,30 @@ class GameDetector:
     _SCOPE_RE = re.compile(rb"app-steam-app(\d+)-")
     _APPID_ARG_RE = re.compile(rb"^AppId=(\d+)$")
 
-    def __init__(self, proc_root: str = "/proc"):
+    def __init__(self, proc_root: str = "/proc", idle_interval_s: float = 2.0,
+                 mono_fn=time.monotonic):
         self.proc_root = proc_root
+        self.idle_interval_s = idle_interval_s
+        self._mono = mono_fn
         self._cache: Optional[Dict[str, Any]] = None
+        self._next_scan_mono = 0.0
 
     def detect(self) -> Optional[str]:
         """Return the running Steam AppID (string) or None."""
         if self._cache and self._still_alive(self._cache):
             return self._cache["appid"]
         self._cache = None
+        now_mono = self._mono()
+        if now_mono < self._next_scan_mono:
+            # Idle throttling: avoid two full /proc walks every second when
+            # no game has been running (desktop mode, disabled plugin, ...).
+            return None
         found = self._scan_scopes() or self._scan_reapers()
         if found:
             self._cache = found
+            self._next_scan_mono = 0.0
             return found["appid"]
+        self._next_scan_mono = now_mono + self.idle_interval_s
         return None
 
     def _still_alive(self, cached: Dict[str, Any]) -> bool:
@@ -253,11 +271,7 @@ class PinManager:
 
     @staticmethod
     def valid_pin(pin: Any) -> bool:
-        return (
-            isinstance(pin, str)
-            and PIN_MIN_LEN <= len(pin) <= PIN_MAX_LEN
-            and pin.isdigit()
-        )
+        return isinstance(pin, str) and re.fullmatch(r"[0-9]{4,6}", pin) is not None
 
     def _load(self) -> Optional[Dict[str, Any]]:
         data = read_json(self.path)
@@ -457,6 +471,10 @@ class Tracker:
         session_s = self.session_limit_s()
         break_s = self.break_s()
         warn_s = float(self.settings.get("warn_sec", DEFAULT_SETTINGS["warn_sec"]))
+        # Never warn earlier than half of the phase (e.g. warn_sec=300 with a
+        # 5 minute session would otherwise fire after the first tick).
+        session_warn_s = min(warn_s, session_s / 2.0)
+        daily_warn_s = min(warn_s, limit_s / 2.0)
 
         # Daily limit always wins.
         if self.is_locked():
@@ -471,12 +489,13 @@ class Tracker:
             out.important = True
             return out
 
-        # Active forced break?
+        # Active forced break? Enforced for the whole break period, even if
+        # the game was closed in the meantime, so quitting the game cannot
+        # cancel a break that already started.
         if self.break_until > 0.0:
             if now_wall < self.break_until:
-                if game_running:
-                    out.enforce = "break"
-                    out.enforce_remaining_s = max(0.0, self.break_until - now_wall)
+                out.enforce = "break"
+                out.enforce_remaining_s = max(0.0, self.break_until - now_wall)
                 return out
             # Break is over.
             self.break_until = 0.0
@@ -523,13 +542,13 @@ class Tracker:
             out.important = True
             return out
 
-        if not self.session_warned and self.session_s >= session_s - warn_s:
+        if not self.session_warned and self.session_s >= session_s - session_warn_s:
             self.session_warned = True
             out.toasts.append({
                 "code": "warn_session",
                 "remaining_s": max(0.0, session_s - self.session_s),
             })
-        if not self.daily_warned and self.played_s >= limit_s - warn_s:
+        if not self.daily_warned and self.played_s >= limit_s - daily_warn_s:
             self.daily_warned = True
             out.toasts.append({
                 "code": "warn_daily",
@@ -554,15 +573,20 @@ class Tracker:
             return
         today = local_day(now_wall)
         saved_day = data.get("day")
+        # Bound restored values against corrupt/absurd state files.
+        max_play = 7.0 * 24.0 * 3600.0
+        max_break = 24.0 * 3600.0
         if saved_day == today:
             self.day = today
-            self.played_s = _finite_nonneg(data.get("played_s"))
-            self.session_s = _finite_nonneg(data.get("session_s"))
-            self.last_play_wall = _finite_nonneg(data.get("last_play_wall"))
+            self.played_s = min(_finite_nonneg(data.get("played_s")), max_play)
+            self.session_s = min(_finite_nonneg(data.get("session_s")), max_play)
+            self.last_play_wall = min(_finite_nonneg(data.get("last_play_wall")), now_wall)
             self.session_warned = bool(data.get("session_warned", False))
             self.daily_warned = bool(data.get("daily_warned", False))
             break_until = _finite_nonneg(data.get("break_until"))
-            self.break_until = break_until if break_until > now_wall else 0.0
+            self.break_until = (break_until
+                                if now_wall < break_until <= now_wall + max_break
+                                else 0.0)
         else:
             # Saved state belongs to an earlier day: keep only a break that is
             # still running across midnight.
@@ -573,7 +597,9 @@ class Tracker:
             self.session_warned = False
             self.daily_warned = False
             break_until = _finite_nonneg(data.get("break_until"))
-            self.break_until = break_until if break_until > now_wall else 0.0
+            self.break_until = (break_until
+                                if now_wall < break_until <= now_wall + max_break
+                                else 0.0)
 
 
 # --------------------------------------------------------------------------
@@ -690,14 +716,38 @@ class Plugin:
             self._suspend_task = asyncio.create_task(self._suspend_once())
 
     async def _run_systemctl(self, args: List[str]) -> tuple:
-        proc = await asyncio.create_subprocess_exec(
-            SYSTEMCTL, *args,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        err = (stderr or b"").decode("utf-8", "replace").strip()[:200]
-        return proc.returncode, err
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                SYSTEMCTL, *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, str(exc)[:200]
+        try:
+            try:
+                _, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=SYSTEMCTL_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                return None, (f"systemctl {' '.join(args)} timed out after "
+                              f"{SYSTEMCTL_TIMEOUT_S:.0f}s")
+            err = (stderr or b"").decode("utf-8", "replace").strip()[:200]
+            return proc.returncode, err
+        finally:
+            if proc.returncode is None:
+                try:
+                    # Its own session: kill the whole group (incl. children).
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except BaseException:  # noqa: BLE001 - cleanup only
+                    pass
 
     async def _suspend_once(self) -> None:
         self._suspend_in_flight = True
@@ -708,35 +758,46 @@ class Plugin:
         rc: Optional[int] = None
         err = ""
         try:
-            rc, err = await self._run_systemctl(["suspend"])
-            if rc != 0:
-                # A block inhibitor (e.g. a game or Steam download) must not
-                # defeat the limit; -i ignores block inhibitors.
-                rc2, err2 = await self._run_systemctl(["suspend", "-i"])
-                if rc2 == 0:
-                    rc, err = rc2, err2
-                else:
-                    err = (err or err2 or "systemctl suspend failed")[:200]
-        except Exception as exc:  # noqa: BLE001 - must never kill the loop
-            err = str(exc)[:200]
-        t1_wall = self._now()
-        t1_mono = self._mono()
-        # While the system is suspended, the wall clock advances but
-        # CLOCK_MONOTONIC does not.
-        slept = ((t1_wall - t0_wall) - (t1_mono - t0_mono)) > SLEPT_MIN_GAP_S
-        self._suspend_in_flight = False
-        self._suspend_task = None
-        if rc == 0 and slept:
-            self._suspend_retry_at = 0.0
-            self._last_suspend_error = ""
-            decky.logger.info("ScreenTime: woke after %.0f s suspend.",
-                              t1_wall - t0_wall)
-        else:
+            try:
+                rc, err = await self._run_systemctl(["suspend"])
+                if rc is not None and rc != 0:
+                    # A block inhibitor (e.g. a game or Steam download) must
+                    # not defeat the limit; -i ignores block inhibitors.
+                    rc2, err2 = await self._run_systemctl(["suspend", "-i"])
+                    if rc2 == 0:
+                        rc, err = rc2, err2
+                    else:
+                        err = (err or err2 or "systemctl suspend failed")[:200]
+            except Exception as exc:  # noqa: BLE001 - must never kill the loop
+                err = str(exc)[:200]
+            t1_wall = self._now()
+            t1_mono = self._mono()
+            # While the system is suspended, the wall clock advances but
+            # CLOCK_MONOTONIC does not (diagnostic only, not success criteria).
+            slept = ((t1_wall - t0_wall) - (t1_mono - t0_mono)) > SLEPT_MIN_GAP_S
+            if rc == 0:
+                # rc 0 means logind completed the suspend, even if the device
+                # was woken again after only a second or two.
+                self._suspend_retry_at = 0.0
+                self._last_suspend_error = ""
+                decky.logger.info(
+                    "ScreenTime: suspend returned after %.0f s (slept=%s).",
+                    t1_wall - t0_wall, slept)
+            else:
+                self._suspend_retry_at = self._now() + SUSPEND_RETRY_S
+                self._last_suspend_error = err or f"suspend rc={rc}"
+                decky.logger.warning("ScreenTime: suspend failed (%s); retry in %.0f s.",
+                                     self._last_suspend_error, SUSPEND_RETRY_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("ScreenTime: suspend task failed")
             self._suspend_retry_at = self._now() + SUSPEND_RETRY_S
-            self._last_suspend_error = err or f"suspend rc={rc}, slept={slept}"
-            decky.logger.warning("ScreenTime: suspend failed (%s); retry in %.0f s.",
-                                 self._last_suspend_error, SUSPEND_RETRY_S)
-        self._maybe_persist(self._now(), force=True)
+            self._last_suspend_error = "interner Fehler beim Suspend"
+        finally:
+            self._suspend_in_flight = False
+            self._suspend_task = None
+            self._maybe_persist(self._now(), force=True)
 
     # ---- loop / lifecycle ----
     async def _tick_once(self) -> None:
@@ -744,7 +805,8 @@ class Plugin:
             return
         now_wall = self._now()
         now_mono = self._mono()
-        appid = self.detector.detect()
+        enabled = bool(self.settings.get("enabled", True))
+        appid = self.detector.detect() if enabled else None
         self._game_appid = appid
         out = self.tracker.tick(now_wall, now_mono, appid is not None, appid)
         if out.toasts:
@@ -754,6 +816,7 @@ class Plugin:
         else:
             self._arm_kind = None
             self._arm_at = 0.0
+            self._last_suspend_error = ""
         self._maybe_persist(now_wall, force=out.important)
 
     async def _loop(self) -> None:
@@ -773,6 +836,12 @@ class Plugin:
         self.tracker.restore(read_json(self._state_path()), now_wall)
         self.pin = PinManager(self._pin_path(), now_fn=self._now)
         self._unloaded = False
+        self._suspend_in_flight = False
+        self._suspend_task = None
+        self._suspend_retry_at = 0.0
+        self._arm_kind = None
+        self._arm_at = 0.0
+        self._last_suspend_error = ""
         decky.logger.info(
             "ScreenTime v2 loaded (enabled=%s, played=%.0fs, break_until=%s, pin=%s)",
             self.settings.get("enabled"), self.tracker.played_s,
@@ -791,7 +860,12 @@ class Plugin:
             self._task = None
         if self._suspend_task is not None:
             self._suspend_task.cancel()
+            try:
+                await self._suspend_task
+            except (asyncio.CancelledError, Exception):
+                pass
             self._suspend_task = None
+        self._suspend_in_flight = False
         self._persist_state()
         decky.logger.info("ScreenTime v2 unloaded.")
 
@@ -850,11 +924,19 @@ class Plugin:
         allowed = {key: value for key, value in patch.items() if key in SETTING_RANGES}
         if not allowed:
             return True
+        old = dict(self.settings)
         self.settings = sanitize_settings(allowed, base=self.settings)
         self.tracker.settings = self.settings
+        if (old.get("session_min") != self.settings.get("session_min")
+                or old.get("warn_sec") != self.settings.get("warn_sec")):
+            # Allow the warning to fire again for the new threshold.
+            self.tracker.session_warned = False
+        if (old.get("daily_limit_min") != self.settings.get("daily_limit_min")
+                or old.get("warn_sec") != self.settings.get("warn_sec")):
+            self.tracker.daily_warned = False
         self.pin.touch()
         self._save_settings()
-        self._maybe_persist(time.time(), force=True)
+        self._maybe_persist(self._now(), force=True)
         return True
 
     async def set_enabled(self, enabled: Any) -> bool:
@@ -866,7 +948,7 @@ class Plugin:
         self.tracker.settings = self.settings
         self.pin.touch()
         self._save_settings()
-        self._maybe_persist(time.time(), force=True)
+        self._maybe_persist(self._now(), force=True)
         decky.logger.info("ScreenTime: enabled=%s", self.settings["enabled"])
         return True
 
